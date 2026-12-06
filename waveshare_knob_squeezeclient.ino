@@ -1,0 +1,2029 @@
+// Install board esp32 by espressif systems
+// Installed libraries SensorLib + lvgl, ESP32-audioI2S-master 
+// --
+// setup as Waveshare ESP32-S3-Touch-AMOLED-1.8 (or esp32s3-dev module) 
+// USB mode: USB-OTG (TinyUSB)
+// Flash Size: 16MB (128Mb)
+// Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)
+// PSRAM: OPI PSRAM
+// --
+// waveshare_knob_squeezelite.ino
+// You need the demo files from Waveshare
+//
+// wget https://files.waveshare.com/wiki/ESP32-S3-Knob-Touch-LCD-1.8/ESP32-S3-Knob-Touch-LCD-1.8-Demo.zip
+// unzip ESP32-S3-Knob-Touch-LCD-1.8-Demo.zip
+// 
+// copy libraries to your Arduino IDE
+// cp -r ~/ESP32-S3-Knob-Touch-LCD-1.8-Demo/Arduino/libraries/* ~/Arduino/libraries/
+//
+// dependencies for the ino - please copy into your Arduino Project folder: 
+// (i'm not going to upload the demo files, as they're not mine)
+//
+// cp ~/ESP32-S3-Knob-Touch-LCD-1.8-Demo/Arduino/examples/04_Encoder_Test/bidi_switch_knob.c ~/Arduino/waveshare_knob_squeezeclient
+// cp ~/ESP32-S3-Knob-Touch-LCD-1.8-Demo/Arduino/examples/04_Encoder_Test/bidi_switch_knob.h ~/Arduino/waveshare_knob_squeezeclient
+// cp ~/ESP32-S3-Knob-Touch-LCD-1.8-Demo/Arduino/examples/08_LVGL_Test/* ~/Arduino/waveshare_knob_squeezeclient
+// rm ~/Arduino/waveshare_knob_squeezeclient/08_LVGL_Test.ino
+// 
+// remove demo picture
+// sed -i '286s|lv_demo_widgets();|//lv_demo_widgets();|' ~/Arduino/waveshare_knob_squeezeclient/lcd_bsp.c
+//
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <HTTPClient.h>
+#include "Audio.h"
+#include "lcd_bsp.h"
+#include "cst816.h"
+#include "lcd_bl_pwm_bsp.h"
+#include "lcd_config.h"
+#include "bidi_switch_knob.h"
+#include "extra/libs/sjpg/tjpgd.h"
+#include <SD_MMC.h>
+#include <dirent.h>
+#include <algorithm>
+#include "USB.h"
+#include "USBMSC.h"
+#include "esp32-hal-tinyusb.h"
+#include "soc/rtc_cntl_reg.h"
+#include "esp_system.h"
+#include <WebServer.h>
+
+USBMSC msc;
+volatile bool usbMscActive      = false;
+volatile bool pendingUsbToggle  = false;
+
+// --- Wi-Fi & Player Configuration (Loaded from /00-Settings.txt on SD Card) ---
+char WIFI_SSID[64]   = "";
+char WIFI_PASS[64]   = "";
+char PLAYER_NAME[48] = "Waveshare-Knob";
+
+WebServer sdHttpServer(8080);
+bool      sdShareViaLyrion = false; // false = Local DAC (offline), true = Stream via Lyrion even for self
+
+// --- USB mass storage
+
+static int32_t onMscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize) {
+  uint32_t secSize = SD_MMC.sectorSize();
+  if (secSize == 0) return -1;
+  uint32_t numSec = bufsize / secSize;
+  for (uint32_t i = 0; i < numSec; i++) {
+    if (!SD_MMC.writeRAW(buffer + (i * secSize), lba + i)) {
+      return -1;
+    }
+  }
+  return bufsize;
+}
+
+static int32_t onMscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
+  uint32_t secSize = SD_MMC.sectorSize();
+  if (secSize == 0) return -1;
+  uint32_t numSec = bufsize / secSize;
+  uint8_t* dst = (uint8_t*)buffer;
+  for (uint32_t i = 0; i < numSec; i++) {
+    if (!SD_MMC.readRAW(dst + (i * secSize), lba + i)) {
+      return -1;
+    }
+  }
+  return bufsize;
+}
+
+static bool onMscStartStop(uint8_t power_condition, bool start, bool load_eject) {
+  if (load_eject) {
+    pendingUsbToggle = true; // Auto-exit USB mode if user clicks "Eject" in Debian file manager!
+  }
+  return true;
+}
+
+#define MAX_BROWSE_ITEMS 500
+
+// --- MicroSD Card (`SD_MMC` 4-bit: CLK=4, CMD=3, D0=5, D1=6, D2=42, D3=2) ---
+#define SD_CLK_PIN 4
+#define SD_CMD_PIN 3
+#define SD_D0_PIN  5
+#define SD_D1_PIN  6
+#define SD_D2_PIN  42
+#define SD_D3_PIN  2
+
+bool        sdMounted       = false;
+bool        playingFromSd   = false;
+String      currentSdDir    = "/";
+bool        sdRootCached    = false;
+int         sdRootCacheCount = 0;
+
+volatile int  pendingSdStep   = 0;     // -1 = Prev, +1 = Next (executed safely in loop())
+volatile bool pendingSdToggle = false; // Play/Pause toggle executed safely in loop()
+volatile int  pendingLmsTransport = 0; // 1 = Toggle Play/Pause, 2 = Prev, 3 = Next
+
+
+// --- Waveshare ESP32-S3-Knob-Touch-LCD-1.8 Hardware Pins ---
+#define I2S_SWITCH_PIN  0   // HIGH = Route PCM5100A DAC to ESP32-S3
+#define I2S_BCLK_PIN    39
+#define I2S_WS_PIN      40
+#define I2S_DOUT_PIN    41
+#define ENCODER_A_PIN   8
+#define ENCODER_B_PIN   7
+
+// --- Lyrion Music Server (LMS) Discovery & Slimproto State ---
+IPAddress lmsIP;
+uint16_t  lmsHttpPort = 9000;
+bool      lmsFound    = false;
+char      lmsName[32] = "Searching LMS...";
+char      playerId[20]; // Client MAC string ("aa:bb:cc:dd:ee:ff")
+char activeTargetId[20]   = ""; // Empty = self (playerId), otherwise MAC/ID of controlled Lyrion player
+char activeTargetName[36] = ""; // Display name of controlled player
+
+const char* getTargetPlayerId() {
+  return (activeTargetId[0] != '\0') ? activeTargetId : playerId;
+}
+
+WiFiClient slimClient;
+Audio      audio;
+
+// --- Shared Playback & UI State ---
+volatile int      curVolume    = 35;   // 0..100
+volatile bool     volDirty     = false;
+volatile bool     isPlaying    = false;
+volatile bool     uiNeedsSync  = true;
+String            trackTitle   = String(PLAYER_NAME);
+String            trackArtist  = "Connecting Wi-Fi...";
+String            trackAlbum   = "";
+
+unsigned long lastStatMs       = 0;
+unsigned long lastMetaMs       = 0;
+unsigned long lastDiscoverMs   = 0;
+unsigned long lastVolSentMs    = 0;
+uint32_t      streamStartMs    = 0;
+
+// --- LVGL Widgets ---
+static lv_obj_t* arc_vol       = nullptr;
+static lv_obj_t* lbl_vol       = nullptr;
+static lv_obj_t* lbl_server    = nullptr;
+static lv_obj_t* lbl_title     = nullptr;
+static lv_obj_t* lbl_artist    = nullptr;
+static lv_obj_t* btn_play      = nullptr;
+static lv_obj_t* lbl_play_icon = nullptr;
+
+// --- Menu & Lyrion Library Browser State ---
+enum UiScreen { SCREEN_PLAYER = 0, SCREEN_MENU = 1 };
+volatile UiScreen activeScreen = SCREEN_PLAYER;
+volatile int      menuIndex    = 0;
+volatile bool     menuDirty    = false;
+
+// --- PSRAM-Backed Browser & Queue Arrays (Frees ~50 KB Internal DMA DRAM for SDMMC!) ---
+struct BrowseEntry {
+  char label[72];
+  char id[160];
+  char cmd[24];
+  bool hasItems;
+  bool isPlayable;
+};
+
+BrowseEntry* browseItems = nullptr;
+int          browseCount = 0;
+
+char (*sdQueue)[160]     = nullptr;
+int    sdQueueCount      = 0;
+int    sdQueueIdx        = -1;
+
+
+struct BrowseLevel {
+  String title;
+  String cmd;
+  String parentId;
+  int    savedIndex;
+};
+BrowseLevel browseStack[6];
+int         browseDepth = 0;
+
+uint8_t     lcdBrightnessPct = 100;
+uint8_t     coverDimPct      = 45;
+
+// --- Cover Art PSRAM Buffers & Built-in TJpgD Decoder ---
+static uint8_t*     coverJpgBuf      = nullptr;
+static uint16_t*    coverRgbBuf      = nullptr;
+static lv_obj_t*    img_cover        = nullptr;
+static lv_img_dsc_t coverImgDsc;
+volatile bool       coverNeedsRedraw = false;
+String              lastCoverKey     = "";
+
+struct JpgMemCtx {
+  const uint8_t* data;
+  size_t len;
+  size_t pos;
+};
+
+static size_t jpgInputCb(JDEC* jd, uint8_t* buff, size_t nbyte) {
+  JpgMemCtx* ctx = (JpgMemCtx*)jd->device;
+  size_t rem = (ctx->pos < ctx->len) ? (ctx->len - ctx->pos) : 0;
+  size_t toRead = (nbyte < rem) ? nbyte : rem;
+  if (buff && toRead > 0) {
+    memcpy(buff, ctx->data + ctx->pos, toRead);
+  }
+  ctx->pos += toRead;
+  return toRead;
+}
+
+static int jpgOutputCb(JDEC* jd, void* bitmap, JRECT* rect) {
+  if (!coverRgbBuf) return 0;
+  uint8_t* src = (uint8_t*)bitmap; // 3 bytes per pixel (R, G, B)
+  int w = rect->right - rect->left + 1;
+  int h = rect->bottom - rect->top + 1;
+
+  for (int row = 0; row < h; row++) {
+    int dstY = rect->top + row;
+    if (dstY >= 360) break;
+    for (int col = 0; col < w; col++) {
+      int dstX = rect->left + col;
+      if (dstX >= 360) { src += 3; continue; }
+      // Dim RGB888 to 45% brightness so artwork never blinds or washes out text
+      uint16_t r = (src[0] * coverDimPct) / 100;
+      uint16_t g = (src[1] * coverDimPct) / 100;
+      uint16_t b = (src[2] * coverDimPct) / 100;
+      src += 3;
+      uint16_t rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+      // Byte-swap for SH8601 QSPI panel
+      coverRgbBuf[dstY * 360 + dstX] = (rgb565 >> 8) | (rgb565 << 8);
+    }
+  }
+  return 1;
+}
+
+// --- Rotary Encoder Callbacks (Waveshare bidi_switch_knob) ---
+static knob_handle_t s_knob = nullptr;
+
+static void on_knob_left(void* arg, void* data) {
+  if (activeScreen == SCREEN_MENU) {
+    if (browseCount > 0) {
+      menuIndex = (menuIndex - 1 + browseCount) % browseCount;
+      menuDirty = true;
+    }
+    return;
+  }
+  int v = curVolume - 3;
+  if (v < 0) v = 0;
+  curVolume = v;
+  volDirty = true;
+  uiNeedsSync = true;
+}
+
+static void on_knob_right(void* arg, void* data) {
+  if (activeScreen == SCREEN_MENU) {
+    if (browseCount > 0) {
+      menuIndex = (menuIndex + 1) % browseCount;
+      menuDirty = true;
+    }
+    return;
+  }
+  int v = curVolume + 3;
+  if (v > 100) v = 100;
+  curVolume = v;
+  volDirty = true;
+  uiNeedsSync = true;
+}
+
+// --- Lyrion JSON-RPC Helper ---
+String sendLmsJsonRpc(const String& cmdArrayJson) {
+  if (!lmsFound || WiFi.status() != WL_CONNECTED) return "";
+  HTTPClient http;
+  String url = "http://" + lmsIP.toString() + ":" + String(lmsHttpPort) + "/jsonrpc.js";
+  if (!http.begin(url)) return "";
+  http.setTimeout(1200);
+  http.addHeader("Content-Type", "application/json");
+  String payload = "{\"id\":1,\"method\":\"slim.request\",\"params\":[\"" + String(getTargetPlayerId()) + "\"," + cmdArrayJson + "]}";
+  int code = http.POST(payload);
+  String resp = (code == 200) ? http.getString() : "";
+  http.end();
+  return resp;
+}
+
+String extractJsonField(const String& json, const char* key) {
+  String pat = String("\"") + key + "\":\"";
+  int idx = json.indexOf(pat);
+  if (idx < 0) return "";
+  int start = idx + pat.length();
+  String out;
+  for (int i = start; i < (int)json.length(); i++) {
+    char c = json.charAt(i);
+    if (c == '\\' && i + 1 < (int)json.length()) {
+      char nxt = json.charAt(++i);
+      if (nxt == '"' || nxt == '\\' || nxt == '/') out += nxt;
+      continue;
+    }
+    if (c == '"') break;
+    out += c;
+  }
+  return out;
+}
+
+// --- Lyrion UDP Auto-Discovery (Port 3483) ---
+bool discoverLyrionServer() {
+  WiFiUDP udp;
+  if (!udp.begin(0)) return false;
+
+  const uint8_t pkt[] = {
+    'e',
+    'I', 'P', 'A', 'D', 0,
+    'N', 'A', 'M', 'E', 0,
+    'J', 'S', 'O', 'N', 0
+  };
+
+  udp.beginPacket(IPAddress(255, 255, 255, 255), 3483);
+  udp.write(pkt, sizeof(pkt));
+  udp.endPacket();
+
+  unsigned long start = millis();
+  while (millis() - start < 700) {
+    int len = udp.parsePacket();
+    if (len > 1) {
+      uint8_t buf[128];
+      int n = udp.read(buf, sizeof(buf) - 1);
+      if (n > 1 && buf[0] == 'E') {
+        lmsIP = udp.remoteIP();
+        lmsHttpPort = 9000;
+        snprintf(lmsName, sizeof(lmsName), "LMS (%s)", lmsIP.toString().c_str());
+
+        int pos = 1;
+        while (pos + 5 <= n) {
+          char tag[5] = { (char)buf[pos], (char)buf[pos+1], (char)buf[pos+2], (char)buf[pos+3], 0 };
+          uint8_t tlen = buf[pos + 4];
+          pos += 5;
+          if (pos + tlen > n) break;
+          char val[64] = {0};
+          memcpy(val, &buf[pos], min((int)tlen, 63));
+          if (strcmp(tag, "NAME") == 0 && tlen > 0) {
+            snprintf(lmsName, sizeof(lmsName), "%s", val);
+          } else if (strcmp(tag, "JSON") == 0 && tlen > 0) {
+            uint16_t p = (uint16_t)atoi(val);
+            if (p > 0) lmsHttpPort = p;
+          }
+          pos += tlen;
+        }
+        lmsFound = true;
+        Serial.printf("Found LMS: %s at %s:%u\n", lmsName, lmsIP.toString().c_str(), lmsHttpPort);
+        udp.stop();
+        uiNeedsSync = true;
+        return true;
+      }
+    }
+    delay(10);
+  }
+  udp.stop();
+  return false;
+}
+
+// --- Slimproto Protocol Helpers (Port 3483) ---
+void sendSlimPacket(const char* op4, const uint8_t* payload, uint32_t len) {
+  if (!slimClient.connected()) return;
+  uint8_t hdr[8];
+  memcpy(hdr, op4, 4);
+  hdr[4] = (len >> 24) & 0xFF;
+  hdr[5] = (len >> 16) & 0xFF;
+  hdr[6] = (len >> 8)  & 0xFF;
+  hdr[7] = len & 0xFF;
+  slimClient.write(hdr, 8);
+  if (len > 0 && payload != nullptr) {
+    slimClient.write(payload, len);
+  }
+}
+
+void sendSlimSetdName() {
+  uint32_t nameLen = strlen(PLAYER_NAME) + 1;
+  uint8_t* buf = (uint8_t*)calloc(1, 1 + nameLen);
+  if (!buf) return;
+  buf[0] = 0x00; // 0x00 = Player Name
+  memcpy(&buf[1], PLAYER_NAME, nameLen);
+  sendSlimPacket("SETD", buf, 1 + nameLen);
+  free(buf);
+}
+
+void sendSlimHelo() {
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+
+  String caps = String("Model=squeezelite,ModelName=SqueezeLite,AccuratePlayPoints=0,HasDigitalOut=1,") +
+                "MaxSampleRate=48000,aac,ogg,flc,mp3,pcm";
+
+  uint32_t totalLen = 36 + caps.length();
+  uint8_t* buf = (uint8_t*)calloc(1, totalLen);
+  if (!buf) return;
+
+  buf[0] = 12; // DeviceID = 12 (Squeezelite)
+  buf[1] = 1;  // Revision = 1
+  memcpy(&buf[2], mac, 6);
+  buf[34] = 'E';
+  buf[35] = 'N';
+  memcpy(&buf[36], caps.c_str(), caps.length());
+
+  sendSlimPacket("HELO", buf, totalLen);
+  free(buf);
+  sendSlimSetdName();
+  Serial.printf("[SLIM] Sent HELO + SETD (%s, MAC=%s)\n", PLAYER_NAME, playerId);
+}
+
+void sendSlimStat(const char* eventCode4) {
+  uint8_t stat[53] = {0};
+  memcpy(&stat[0], eventCode4, 4);
+  uint32_t elapsedMs = isPlaying ? (millis() - streamStartMs) : 0;
+  uint32_t elapsedSec = elapsedMs / 1000;
+
+  uint32_t bufSize = 131072;
+  uint32_t bufFull = isPlaying ? 98304 : 0;
+  stat[14] = (bufSize >> 24) & 0xFF; stat[15] = (bufSize >> 16) & 0xFF;
+  stat[16] = (bufSize >> 8)  & 0xFF; stat[17] = bufSize & 0xFF;
+  stat[18] = (bufFull >> 24) & 0xFF; stat[19] = (bufFull >> 16) & 0xFF;
+  stat[20] = (bufFull >> 8)  & 0xFF; stat[21] = bufFull & 0xFF;
+
+  stat[30] = (elapsedSec >> 24) & 0xFF; stat[31] = (elapsedSec >> 16) & 0xFF;
+  stat[32] = (elapsedSec >> 8)  & 0xFF; stat[33] = elapsedSec & 0xFF;
+
+  stat[41] = (elapsedMs >> 24) & 0xFF; stat[42] = (elapsedMs >> 16) & 0xFF;
+  stat[43] = (elapsedMs >> 8)  & 0xFF; stat[44] = elapsedMs & 0xFF;
+
+  sendSlimPacket("STAT", stat, sizeof(stat));
+}
+
+void handleSlimServerFrame() {
+  while (slimClient.connected() && slimClient.available() >= 2) {
+    uint8_t lenBuf[2];
+    slimClient.readBytes(lenBuf, 2);
+    uint16_t frameLen = ((uint16_t)lenBuf[0] << 8) | lenBuf[1];
+    if (frameLen < 4 || frameLen > 2048) {
+      slimClient.flush();
+      return;
+    }
+
+    unsigned long t0 = millis();
+    while (slimClient.available() < frameLen && millis() - t0 < 500) {
+      delay(2);
+    }
+    if (slimClient.available() < frameLen) return;
+
+    uint8_t* frame = (uint8_t*)malloc(frameLen);
+    if (!frame) return;
+    slimClient.readBytes(frame, frameLen);
+
+    char cmd[5] = { (char)frame[0], (char)frame[1], (char)frame[2], (char)frame[3], 0 };
+
+    if (strcmp(cmd, "setd") == 0 && frameLen >= 5) {
+      if (frame[4] == 0x00) {
+        sendSlimSetdName();
+      }
+    }
+    else if (strcmp(cmd, "strm") == 0 && frameLen >= 28) {
+      char sub = (char)frame[4];
+      if (sub == 's') {
+        uint16_t port = ((uint16_t)frame[22] << 8) | frame[23];
+        if (port == 0) port = lmsHttpPort;
+        uint32_t srvIpRaw = ((uint32_t)frame[24] << 24) | ((uint32_t)frame[25] << 16) |
+                            ((uint32_t)frame[26] << 8)  | frame[27];
+        IPAddress streamHost = (srvIpRaw != 0) ? IPAddress(frame[24], frame[25], frame[26], frame[27]) : lmsIP;
+
+        String httpReq = "";
+        for (uint16_t i = 28; i < frameLen; i++) {
+          httpReq += (char)frame[i];
+        }
+        String streamPath = "/stream.mp3?player=" + String(playerId);
+        int sp1 = httpReq.indexOf(' ');
+        int sp2 = (sp1 >= 0) ? httpReq.indexOf(' ', sp1 + 1) : -1;
+        if (sp1 >= 0 && sp2 > sp1) {
+          streamPath = httpReq.substring(sp1 + 1, sp2);
+        }
+
+        String streamUrl = "http://" + streamHost.toString() + ":" + String(port) + streamPath;
+        Serial.printf("[SLIM] Stream URL: %s\n", streamUrl.c_str());
+        audio.stopSong();
+        playingFromSd = false;
+        sendSlimStat("STMc");
+        audio.connecttohost(streamUrl.c_str());
+        isPlaying = true;
+        streamStartMs = millis();
+        sendSlimStat("STMs");
+        sendSlimStat("STMa");
+        sendSlimStat("STMd");
+        lastMetaMs = 0;
+        uiNeedsSync = true;
+      }
+      else if (sub == 'q') {
+        if (!playingFromSd) {
+          audio.stopSong();
+          isPlaying = false;
+          sendSlimStat("STMf");
+          uiNeedsSync = true;
+        }
+      }
+      else if (sub == 'p') {
+        if (audio.isRunning()) audio.pauseResume();
+        isPlaying = false;
+        sendSlimStat("STMp");
+        uiNeedsSync = true;
+      }
+      else if (sub == 'u') {
+        if (!audio.isRunning()) audio.pauseResume();
+        isPlaying = true;
+        sendSlimStat("STMr");
+        uiNeedsSync = true;
+      }
+      else if (sub == 't') {
+        sendSlimStat("STMt");
+      }
+    }
+    else if (strcmp(cmd, "audg") == 0 && frameLen >= 18) {
+      // Only sync local audg to curVolume when controlling self (not a remote player)
+      if (activeTargetId[0] == '\0' && (millis() - lastVolSentMs > 600)) {
+        uint32_t gain = ((uint32_t)frame[14] << 24) | ((uint32_t)frame[15] << 16) |
+                        ((uint32_t)frame[16] << 8)  | frame[17];
+        int pct = constrain((int)((gain * 100UL + 32768UL) / 65536UL), 0, 100);
+        audio.setVolume(map(pct, 0, 100, 0, 21));
+        uiNeedsSync = true;
+      }
+    }
+
+    free(frame);
+  }
+}
+
+// --- Touch Button Handlers (Execute Inside LVGL Task) ---
+static void on_btn_play_clicked(lv_event_t* e) {
+  if (usbMscActive) {
+    pendingUsbToggle = true;
+    return;
+  }
+  if (playingFromSd) {
+    pendingSdToggle = true;
+    return;
+  }
+  bool wasPlaying = isPlaying;
+  isPlaying = !wasPlaying; // Instant UI icon feedback
+  uiNeedsSync = true;
+  pendingLmsTransport = wasPlaying ? 4 : 1; // 4 = Pause/Stop, 1 = Play
+}
+
+static void on_btn_prev_clicked(lv_event_t* e) {
+  if (playingFromSd && sdQueueCount > 0) {
+    pendingSdStep = -1;
+    return;
+  }
+  pendingLmsTransport = 2;
+}
+
+static void on_btn_next_clicked(lv_event_t* e) {
+  if (playingFromSd && sdQueueCount > 0) {
+    pendingSdStep = 1;
+    return;
+  }
+  pendingLmsTransport = 3;
+}
+
+void audio_eof_mp3(const char* info) {
+  if (playingFromSd && sdQueueCount > 0) {
+    pendingSdStep = 1;
+  }
+}
+
+void audio_eof_stream(const char* info) {
+  if (playingFromSd && sdQueueCount > 0) {
+    pendingSdStep = 1;
+  }
+}
+
+void audio_info(const char* info) {
+  if (!playingFromSd || sdQueueCount <= 0 || info == nullptr) return;
+  if (strstr(info, "End of file") != nullptr || strstr(info, "stream ready") == nullptr && strstr(info, "EOF") != nullptr) {
+    pendingSdStep = 1;
+  }
+}
+
+static lv_obj_t* menu_panel      = nullptr;
+static lv_obj_t* lbl_menu_header = nullptr;
+static lv_obj_t* menu_row_btns[5];
+static lv_obj_t* menu_row_lbls[5];
+static int renderedRowIdx[5] = { -1, -1, -1, -1, -1 };
+
+volatile int     pendingMenuExec = -1;
+volatile bool    pendingMenuBack = false;
+volatile bool    pendingOpenMenu = false;
+
+static void on_open_menu_clicked(lv_event_t* e) {
+  pendingOpenMenu = true;
+}
+
+static void on_menu_back_clicked(lv_event_t* e) {
+  pendingMenuBack = true;
+}
+
+static void on_menu_row_clicked(lv_event_t* e) {
+  int slot = (int)(intptr_t)lv_event_get_user_data(e);
+  if (slot >= 0 && slot < 5) {
+    int idx = renderedRowIdx[slot];
+    if (idx >= 0 && idx < browseCount) {
+      menuIndex = idx;
+      pendingMenuExec = idx;
+    }
+  }
+}
+
+void setRootMenu();
+void setMyMusicSubmenu();
+void setSettingsSubmenu();
+void fetchLmsBrowseList(const String& cmd, const String& itemId);
+void loadSdDirectory(const String& dirPath);
+void playSdTrackAtIndex(int idx);
+
+void enableUsbMassStorage() {
+  if (!sdMounted || usbMscActive) return;
+  audio.stopSong();
+  playingFromSd = false;
+  isPlaying = false;
+
+  // Temporarily switch SD_MMC to 4-bit 40 MHz mode for maximum USB transfer throughput
+  SD_MMC.end();
+  delay(30);
+  SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN, SD_D1_PIN, SD_D2_PIN, SD_D3_PIN);
+  if (!SD_MMC.begin("/sdcard", false, false, 40000)) {
+    // Fallback to 1-bit if 4-bit fails
+    SD_MMC.begin("/sdcard", true, false, 20000);
+  }
+
+  uint32_t secCount = SD_MMC.numSectors();
+  uint16_t secSize  = SD_MMC.sectorSize();
+  if (secCount == 0 || secSize == 0) return;
+
+  msc.vendorID("Waveshre");
+  msc.productID("SqueezeKnob SD");
+  msc.productRevision("1.0");
+  msc.onRead(onMscRead);
+  msc.onWrite(onMscWrite);
+  msc.onStartStop(onMscStartStop);
+  msc.mediaPresent(true);
+  msc.begin(secCount, secSize);
+  USB.begin();
+
+  usbMscActive = true;
+  trackTitle   = "USB Drive Active";
+  trackArtist  = "Tap screen to eject";
+  activeScreen = SCREEN_PLAYER;
+  menuDirty    = true;
+  uiNeedsSync  = true;
+  Serial.printf("[USB] Mounted SD as 4-bit USB Mass Storage (%u sectors x %u B)\n", secCount, secSize);
+}
+
+void disableUsbMassStorage() {
+  if (!usbMscActive) return;
+  msc.mediaPresent(false);
+  msc.end();
+  usbMscActive = false;
+
+  // Remount SD_MMC so newly copied music is immediately visible
+  SD_MMC.end();
+  delay(50);
+  SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN, SD_D1_PIN, SD_D2_PIN, SD_D3_PIN);
+  sdMounted = SD_MMC.begin("/sdcard", true, false, 20000);
+    if (sdMounted) {
+    loadOrCreateSdSettings();
+    if (strlen(WIFI_SSID) > 0 && strcmp(WIFI_SSID, "YOUR_WIFI_SSID") != 0) {
+      lmsFound = false;
+      if (slimClient.connected()) slimClient.stop();
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+  }
+
+  trackTitle  = PLAYER_NAME;
+  trackArtist = sdMounted ? "SD Card Ready" : "SD Remount Failed";
+  uiNeedsSync = true;
+  Serial.println("[USB] Ejected USB Mass Storage & remounted SD_MMC");
+}
+
+void enterRomBootloader() {
+  audio.stopSong();
+  playingFromSd = false;
+  isPlaying = false;
+
+  // Hide menu overlay and show clear "Bootloader Flashing Mode" banner
+  activeScreen = SCREEN_PLAYER;
+  menuDirty    = true;
+  trackTitle   = "BOOTLOADER MODE";
+  trackArtist  = "Click Upload in IDE";
+  lmsName[0]   = '\0';
+  uiNeedsSync  = true;
+
+  // Wait 350ms so LVGL timer renders the "BOOTLOADER MODE" screen before rebooting
+  unsigned long t0 = millis();
+  while (millis() - t0 < 350) {
+    delay(10);
+  }
+
+  usb_persist_restart(RESTART_BOOTLOADER);
+}
+
+
+void fetchLmsPlayersList() {
+  browseCount = 0;
+  String resp = sendLmsJsonRpc("[\"players\",0,25]");
+  int loopIdx = resp.indexOf("\"players_loop\":[");
+  if (loopIdx < 0) {
+    setBrowseEntry(0, "No Players Found", "", "noop", false, false);
+    browseCount = 1;
+    menuIndex = 0;
+    menuDirty = true;
+    return;
+  }
+
+  int pos = loopIdx + 16;
+  while (pos < (int)resp.length() && browseCount < MAX_BROWSE_ITEMS) {
+    int objStart = resp.indexOf('{', pos);
+    if (objStart < 0) break;
+    int depth = 0, objEnd = -1;
+    for (int i = objStart; i < (int)resp.length(); i++) {
+      if (resp.charAt(i) == '{') depth++;
+      else if (resp.charAt(i) == '}') {
+        depth--;
+        if (depth == 0) { objEnd = i; break; }
+      }
+    }
+    if (objEnd < 0) break;
+
+    String itemJson = resp.substring(objStart, objEnd + 1);
+    pos = objEnd + 1;
+
+    String pName = extractJsonField(itemJson, "name");
+    String pId   = extractJsonField(itemJson, "playerid");
+    if (pName.length() > 0 && pId.length() > 0) {
+      bool isCurrent = (pId == String(getTargetPlayerId()));
+      String prefix = isCurrent ? (LV_SYMBOL_OK " ") : (LV_SYMBOL_AUDIO " ");
+      // Store player name in cmd field and playerid in id field
+      setBrowseEntry(browseCount++, prefix + pName, pId, "select_player", false, false);
+    }
+  }
+
+  if (browseCount == 0) {
+    setBrowseEntry(0, "No Players Found", "", "noop", false, false);
+    browseCount = 1;
+  }
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+
+void handleMenuActionsInLoop() {
+  if (pendingOpenMenu) {
+    pendingOpenMenu = false;
+    setRootMenu();
+    activeScreen = SCREEN_MENU;
+    menuDirty = true;
+  }
+
+  if (pendingMenuBack) {
+    pendingMenuBack = false;
+    if (browseDepth <= 0) {
+      activeScreen = SCREEN_PLAYER;
+      menuDirty = true;
+    } else {
+      browseDepth--;
+      BrowseLevel prev = browseStack[browseDepth];
+      if (prev.cmd == "root") setRootMenu();
+      else if (prev.cmd == "root_mymusic") setMyMusicSubmenu();
+      else if (prev.cmd == "sd_dir") loadSdDirectory(prev.parentId);
+      else fetchLmsBrowseList(prev.cmd, prev.parentId);
+
+      if (prev.savedIndex >= 0 && prev.savedIndex < browseCount) {
+        menuIndex = prev.savedIndex;
+        menuDirty = true;
+      }
+    }
+  }
+
+  if (pendingMenuExec >= 0) {
+    int idx = pendingMenuExec;
+    pendingMenuExec = -1;
+    if (idx >= browseCount) return;
+
+    String itemLabel    = browseItems[idx].label;
+    String itemId       = browseItems[idx].id;
+    String itemCmd      = browseItems[idx].cmd;
+    bool   itemHasItems = browseItems[idx].hasItems;
+
+    if (itemCmd == "root_mymusic") {
+      if (browseDepth < 5) browseStack[browseDepth++] = { "Menu", "root", "", idx };
+      setMyMusicSubmenu();
+    }
+    else if (itemCmd == "root_settings") {
+      if (browseDepth < 5) browseStack[browseDepth++] = { "Menu", "root", "", idx };
+      setSettingsSubmenu();
+    }
+    else if (itemCmd == "root_players") {
+      if (browseDepth < 5) browseStack[browseDepth++] = { "Menu", "root", "", idx };
+      fetchLmsPlayersList();
+    }
+    else if (itemCmd == "select_player") {
+      int sp = itemLabel.indexOf(' ');
+      String cleanName = (sp >= 0) ? itemLabel.substring(sp + 1) : itemLabel;
+      cleanName.trim();
+
+      if (itemId.equalsIgnoreCase(String(playerId))) {
+        activeTargetId[0]   = '\0';
+        activeTargetName[0] = '\0';
+      } else {
+        snprintf(activeTargetId,   sizeof(activeTargetId),   "%s", itemId.c_str());
+        snprintf(activeTargetName, sizeof(activeTargetName), "%s", cleanName.c_str());
+      }
+
+      playingFromSd = false;
+      trackTitle    = (activeTargetName[0] != '\0') ? String(activeTargetName) : String(PLAYER_NAME);
+      trackArtist   = "Loading...";
+      if (coverRgbBuf) {
+        memset(coverRgbBuf, 0, 360 * 360 * sizeof(uint16_t));
+        coverNeedsRedraw = true;
+      }
+      lastCoverKey  = "";
+      lastMetaMs    = 0; // Force immediate fetchLyrionNowPlaying() on next loop tick!
+      activeScreen  = SCREEN_PLAYER;
+      menuDirty     = true;
+      uiNeedsSync   = true;
+    }
+    else if (itemCmd == "set_bright") {
+      lcdBrightnessPct += 25;
+      if (lcdBrightnessPct > 100) lcdBrightnessPct = 25;
+      uint8_t pwm = (uint8_t)((lcdBrightnessPct * 255) / 100);
+      setUpdutySubdivide(pwm);
+      setSettingsSubmenu();
+    }
+    else if (itemCmd == "set_dim") {
+      coverDimPct += 20;
+      if (coverDimPct > 85) coverDimPct = 25;
+      lastCoverKey = "";
+      lastMetaMs = 0;
+      setSettingsSubmenu();
+    }
+    else if (itemCmd == "set_sd_mode") {
+      sdShareViaLyrion = !sdShareViaLyrion;
+      setSettingsSubmenu();
+    }
+    else if (itemCmd == "usb_msc") {
+      enableUsbMassStorage();
+    }
+    else if (itemCmd == "boot_flash") {
+      enterRomBootloader();
+    }
+    else if (itemCmd == "power_off") {
+      sendLmsJsonRpc("[\"power\",0]");
+      if (activeTargetId[0] == '\0') {
+        audio.stopSong();
+        isPlaying = false;
+        setUpdutySubdivide(0);
+      }
+      activeScreen = SCREEN_PLAYER;
+      menuDirty = true;
+      uiNeedsSync = true;
+      lastMetaMs = 0;
+    }
+    else if (itemCmd == "random_mix") {
+      sendLmsJsonRpc("[\"randomplay\",\"tracks\"]");
+      activeScreen = SCREEN_PLAYER;
+      menuDirty = true;
+      lastMetaMs = 0;
+    }
+    else if (itemCmd == "noop") {
+      // Info row, do nothing
+    }
+    else if (itemCmd == "sd_dir") {
+      if (browseDepth < 5) browseStack[browseDepth++] = { itemLabel, "sd_dir", currentSdDir, idx };
+      loadSdDirectory(itemId);
+    }
+    else if (itemCmd == "sd_file") {
+      int targetIdx = 0;
+      for (int q = 0; q < sdQueueCount; q++) {
+        if (itemId == sdQueue[q]) { targetIdx = q; break; }
+      }
+
+      bool useLyrionNetwork = (activeTargetId[0] != '\0') || sdShareViaLyrion;
+      if (useLyrionNetwork && lmsFound && WiFi.status() == WL_CONNECTED) {
+        playingFromSd = false;
+        String baseUrl = "http://" + WiFi.localIP().toString() + ":8080/sd?p=";
+
+        // Load clicked track immediately, then append remaining tracks in folder so Lyrion auto-advances!
+        String firstPath = String(sdQueue[targetIdx]);
+        int slash = firstPath.lastIndexOf('/');
+        String firstTitle = (slash >= 0) ? firstPath.substring(slash + 1) : firstPath;
+        firstTitle.replace("\"", "'");
+
+        sendLmsJsonRpc("[\"playlist\",\"play\",\"" + baseUrl + urlEncodePath(firstPath) + "\",\"" + firstTitle + "\"]");
+
+        for (int q = targetIdx + 1; q < sdQueueCount; q++) {
+          String nextPath = String(sdQueue[q]);
+          int s2 = nextPath.lastIndexOf('/');
+          String nextTitle = (s2 >= 0) ? nextPath.substring(s2 + 1) : nextPath;
+          nextTitle.replace("\"", "'");
+          sendLmsJsonRpc("[\"playlist\",\"add\",\"" + baseUrl + urlEncodePath(nextPath) + "\",\"" + nextTitle + "\"]");
+        }
+
+        setUpdutySubdivide((uint8_t)((lcdBrightnessPct * 255) / 100));
+        activeScreen = SCREEN_PLAYER;
+        menuDirty = true;
+        lastMetaMs = 0;
+      } else {
+        playSdTrackAtIndex(targetIdx);
+        setUpdutySubdivide((uint8_t)((lcdBrightnessPct * 255) / 100));
+        activeScreen = SCREEN_PLAYER;
+        menuDirty = true;
+      }
+    }
+    else if (itemHasItems && itemCmd != "playlists" && itemCmd != "albums") {
+      if (browseDepth < 5) browseStack[browseDepth++] = { itemLabel, itemCmd, itemId, idx };
+      fetchLmsBrowseList(itemCmd, itemId);
+    }
+    else {
+      playingFromSd = false;
+      if (itemCmd == "playlists") {
+        sendLmsJsonRpc("[\"playlistcontrol\",\"cmd:load\",\"playlist_id:" + itemId + "\"]");
+      } else if (itemCmd == "albums") {
+        sendLmsJsonRpc("[\"playlistcontrol\",\"cmd:load\",\"album_id:" + itemId + "\"]");
+      } else if (itemCmd == "favorites") {
+        sendLmsJsonRpc("[\"favorites\",\"playlist\",\"play\",\"item_id:" + itemId + "\"]");
+      } else {
+        sendLmsJsonRpc("[\"" + itemCmd + "\",\"playlist\",\"play\",\"item_id:" + itemId + "\"]");
+      }
+      setUpdutySubdivide((uint8_t)((lcdBrightnessPct * 255) / 100));
+      activeScreen = SCREEN_PLAYER;
+      menuDirty = true;
+      lastMetaMs = 0;
+    }
+  }
+}
+
+
+
+// --- Periodic LVGL UI Sync Timer (Runs Safely Inside Waveshare LVGL Task) ---
+static void ui_refresh_timer_cb(lv_timer_t* timer) {
+  if (coverNeedsRedraw && img_cover) {
+    coverNeedsRedraw = false;
+    lv_obj_invalidate(img_cover);
+  }
+  if (menuDirty && menu_panel) {
+    menuDirty = false;
+    if (activeScreen == SCREEN_MENU) {
+      lv_obj_clear_flag(menu_panel, LV_OBJ_FLAG_HIDDEN);
+      if (lbl_menu_header) {
+        lv_label_set_text(lbl_menu_header, (browseDepth > 0) ? LV_SYMBOL_LEFT " BACK" : LV_SYMBOL_CLOSE " CLOSE");
+      }
+      int topIdx = (menuIndex >= 5) ? (menuIndex - 4) : 0;
+      for (int r = 0; r < 5; r++) {
+        int idx = topIdx + r;
+        if (idx < browseCount) {
+          renderedRowIdx[r] = idx;
+          lv_obj_clear_flag(menu_row_btns[r], LV_OBJ_FLAG_HIDDEN);
+          lv_label_set_text(menu_row_lbls[r], browseItems[idx].label);
+          bool sel = (idx == menuIndex);
+          lv_obj_set_style_bg_color(menu_row_btns[r], lv_color_hex(sel ? 0x093A5D : 0x131E30), 0);
+          lv_obj_set_style_border_color(menu_row_btns[r], lv_color_hex(sel ? 0x00D4FF : 0x263852), 0);
+        } else {
+          renderedRowIdx[r] = -1;
+          lv_obj_add_flag(menu_row_btns[r], LV_OBJ_FLAG_HIDDEN);
+        }
+      }
+    } else {
+      lv_obj_add_flag(menu_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+  if (!uiNeedsSync) return;
+  uiNeedsSync = false;
+
+  if (arc_vol) lv_arc_set_value(arc_vol, curVolume);
+  if (lbl_vol) lv_label_set_text_fmt(lbl_vol, "VOL %d%%", curVolume);
+  if (lbl_server) {
+    if (activeTargetName[0] != '\0') {
+      String hdr = String(LV_SYMBOL_AUDIO " ") + String(activeTargetName);
+      lv_label_set_text(lbl_server, hdr.c_str());
+    } else {
+      lv_label_set_text(lbl_server, lmsName);
+    }
+  }
+  if (lbl_title) lv_label_set_text(lbl_title, trackTitle.c_str());
+  if (lbl_artist) lv_label_set_text(lbl_artist, trackArtist.c_str());
+  if (lbl_play_icon) {
+    lv_label_set_text(lbl_play_icon, isPlaying ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+  }
+}
+
+void setBrowseEntry(int idx, const String& lbl, const String& id, const String& cmd, bool hasSub, bool play) {
+  if (!browseItems || idx < 0 || idx >= MAX_BROWSE_ITEMS) return;
+  snprintf(browseItems[idx].label, sizeof(browseItems[idx].label), "%s", lbl.c_str());
+  snprintf(browseItems[idx].id,    sizeof(browseItems[idx].id),    "%s", id.c_str());
+  snprintf(browseItems[idx].cmd,   sizeof(browseItems[idx].cmd),   "%s", cmd.c_str());
+  browseItems[idx].hasItems   = hasSub;
+  browseItems[idx].isPlayable = play;
+}
+
+void setRootMenu() {
+  browseDepth = 0;
+  browseCount = 6;
+  setBrowseEntry(0, LV_SYMBOL_DIRECTORY "  My Music",  "", "root_mymusic",  true,  false);
+  setBrowseEntry(1, LV_SYMBOL_WIFI      "  Radio",     "", "root_radio",    true,  false);
+  setBrowseEntry(2, LV_SYMBOL_CHARGE    "  Favorites", "", "favorites",     true,  false);
+  setBrowseEntry(3, LV_SYMBOL_VOLUME_MAX"  Players",   "", "root_players",  true,  false);
+  setBrowseEntry(4, LV_SYMBOL_SETTINGS  "  Settings",  "", "root_settings", true,  false);
+  setBrowseEntry(5, LV_SYMBOL_POWER     "  Turn Off",  "", "power_off",     false, false);
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+void setMyMusicSubmenu() {
+  browseCount = 5;
+  setBrowseEntry(0, LV_SYMBOL_SD_CARD "  SD Card",    "/", "sd_dir",     true,  false);
+  setBrowseEntry(1, LV_SYMBOL_LIST    "  Playlists",  "",  "playlists",  true,  false);
+  setBrowseEntry(2, LV_SYMBOL_IMAGE   "  Albums",     "",  "albums",     true,  false);
+  setBrowseEntry(3, LV_SYMBOL_AUDIO   "  Artists",    "",  "artists",    true,  false);
+  setBrowseEntry(4, LV_SYMBOL_SHUFFLE "  Random Mix", "",  "random_mix", false, true);
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+void setSettingsSubmenu() {
+  browseCount = 5;
+  setBrowseEntry(0, "Brightness: " + String(lcdBrightnessPct) + "%", "", "set_bright", false, false);
+  setBrowseEntry(1, "Cover Dim: "  + String(coverDimPct)      + "%", "", "set_dim",    false, false);
+  setBrowseEntry(2, sdShareViaLyrion ? "SD Play: Lyrion Net" : "SD Play: Local DAC", "", "set_sd_mode", false, false);
+  setBrowseEntry(3, LV_SYMBOL_USB "  USB Drive Mode",                "", "usb_msc",    false, false);
+  setBrowseEntry(4, LV_SYMBOL_REFRESH "  Bootloader (Flash)",        "", "boot_flash", false, false);
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+
+bool isSupportedAudioFile(const String& name) {
+  String lower = name;
+  lower.toLowerCase();
+  return lower.endsWith(".mp3") || lower.endsWith(".flac") ||
+         lower.endsWith(".ogg") || lower.endsWith(".wav")  ||
+         lower.endsWith(".m4a") || lower.endsWith(".aac");
+}
+
+void loadSdDirectory(const String& dirPath) {
+  browseCount = 0;
+  sdQueueCount = 0;
+  currentSdDir = dirPath;
+
+  if (!sdMounted) {
+    setBrowseEntry(0, "No SD Card Found", "", "noop", false, false);
+    browseCount = 1;
+    menuIndex = 0;
+    menuDirty = true;
+    return;
+  }
+
+  unsigned long t0 = millis();
+  String vfsPath = (dirPath == "/") ? "/sdcard" : ("/sdcard" + dirPath);
+  DIR* dir = opendir(vfsPath.c_str());
+  if (!dir) {
+    delay(20);
+    dir = opendir(vfsPath.c_str());
+  }
+  if (!dir) {
+    Serial.printf("[SD] opendir failed for: %s\n", vfsPath.c_str());
+    setBrowseEntry(0, "Empty / Invalid Dir", "", "noop", false, false);
+    browseCount = 1;
+    menuIndex = 0;
+    menuDirty = true;
+    return;
+  }
+
+  struct dirent* ent;
+  while ((ent = readdir(dir)) != nullptr && browseCount < MAX_BROWSE_ITEMS) {
+    const char* dname = ent->d_name;
+    if (dname[0] == '.') continue;
+
+    String baseName(dname);
+    String fullPath = (dirPath == "/") ? ("/" + baseName) : (dirPath + "/" + baseName);
+
+    bool isDir = (ent->d_type == DT_DIR);
+    if (ent->d_type == DT_UNKNOWN) {
+      if (dirPath == "/") {
+        isDir = true;
+      } else {
+        struct stat st;
+        String fullVfs = vfsPath + "/" + baseName;
+        if (stat(fullVfs.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+          isDir = true;
+        }
+      }
+    }
+
+    if (isDir) {
+      setBrowseEntry(browseCount++, LV_SYMBOL_DIRECTORY " " + baseName, fullPath, "sd_dir", true, false);
+    } else if (isSupportedAudioFile(baseName)) {
+      setBrowseEntry(browseCount++, LV_SYMBOL_AUDIO " " + baseName, fullPath, "sd_file", false, true);
+    }
+  }
+  closedir(dir);
+
+  std::sort(browseItems, browseItems + browseCount, [](const BrowseEntry& a, const BrowseEntry& b) {
+    if (a.hasItems != b.hasItems) return a.hasItems && !b.hasItems;
+    return strcmp(a.label, b.label) < 0;
+  });
+
+  for (int i = 0; i < browseCount; i++) {
+    if (!browseItems[i].hasItems && browseItems[i].isPlayable && sdQueue && sdQueueCount < MAX_BROWSE_ITEMS) {
+      snprintf(sdQueue[sdQueueCount++], 160, "%s", browseItems[i].id);
+    }
+  }
+
+  if (browseCount == 0) {
+    setBrowseEntry(0, "(No audio files)", "", "noop", false, false);
+    browseCount = 1;
+  }
+
+  Serial.printf("[SD] Listed %d items in %lu ms\n", browseCount, millis() - t0);
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+// Extract "Artist • Album" from "/Artist/Album/song.mp3" or "Artist" from "/Artist/song.mp3"
+String extractArtistAlbumFromPath(const String& fullPath) {
+  int lastSlash = fullPath.lastIndexOf('/');
+  if (lastSlash <= 0) return "SD Card";
+  String dirOnly = fullPath.substring(0, lastSlash);
+  int prevSlash = dirOnly.lastIndexOf('/');
+  if (prevSlash > 0) {
+    String artistPart = dirOnly.substring(0, prevSlash);
+    int topSlash = artistPart.lastIndexOf('/');
+    if (topSlash >= 0) artistPart = artistPart.substring(topSlash + 1);
+    String albumPart = dirOnly.substring(prevSlash + 1);
+    return artistPart + " • " + albumPart;
+  }
+  return dirOnly.substring(1);
+}
+
+// Decode a JPEG buffer into the 360x360 dimmed background cover
+bool decodeCoverJpgBuffer(const uint8_t* jpgData, size_t jpgLen) {
+  if (!coverJpgBuf || !coverRgbBuf || !jpgData || jpgLen < 128 || jpgLen >= 262144) return false;
+  if (jpgData[0] != 0xFF || jpgData[1] != 0xD8) return false;
+
+  uint8_t workBuf[4096];
+  JDEC jdec;
+  JpgMemCtx ctx = { jpgData, jpgLen, 0 };
+  if (jd_prepare(&jdec, jpgInputCb, workBuf, sizeof(workBuf), &ctx) == JDR_OK) {
+    if (jd_decomp(&jdec, jpgOutputCb, 0) == JDR_OK) {
+      coverNeedsRedraw = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Scan first 96 KB of MP3/FLAC file for embedded JPEG cover art (FF D8 ... FF D9)
+bool extractEmbeddedCoverFromAudioFile(const String& trackPath) {
+  File f = SD_MMC.open(trackPath.c_str(), FILE_READ);
+  if (!f) return false;
+  size_t toRead = min((size_t)f.size(), (size_t)98304);
+  if (toRead < 256) { f.close(); return false; }
+
+  size_t n = f.read(coverJpgBuf, toRead);
+  f.close();
+
+  int soi = -1;
+  for (size_t i = 0; i + 3 < n; i++) {
+    if (coverJpgBuf[i] == 0xFF && coverJpgBuf[i + 1] == 0xD8 && coverJpgBuf[i + 2] == 0xFF) {
+      soi = (int)i;
+      break;
+    }
+  }
+  if (soi < 0) return false;
+
+  int eoi = -1;
+  for (size_t i = (size_t)soi + 16; i + 1 < n; i++) {
+    if (coverJpgBuf[i] == 0xFF && coverJpgBuf[i + 1] == 0xD9) {
+      eoi = (int)i + 2;
+      break;
+    }
+  }
+  if (eoi <= soi) return false;
+
+  return decodeCoverJpgBuffer(coverJpgBuf + soi, (size_t)(eoi - soi));
+}
+
+void loadSdCoverArt(const String& trackPath) {
+  if (!sdMounted || !coverJpgBuf || !coverRgbBuf) return;
+
+  memset(coverRgbBuf, 0, 360 * 360 * sizeof(uint16_t));
+  coverNeedsRedraw = true;
+
+  // 1. Try embedded JPEG cover art inside the audio file first
+  if (extractEmbeddedCoverFromAudioFile(trackPath)) {
+    lastCoverKey = "SD_EMB|" + trackPath;
+    return;
+  }
+
+  // 2. Fallback to folder.jpg / cover.jpg in the album directory
+  int slash = trackPath.lastIndexOf('/');
+  String folder = (slash > 0) ? trackPath.substring(0, slash) : "/";
+  const char* names[4] = { "/folder.jpg", "/cover.jpg", "/Folder.jpg", "/Cover.jpg" };
+  for (int i = 0; i < 4; i++) {
+    String candidate = (folder == "/") ? String(names[i]) : (folder + String(names[i]));
+    if (SD_MMC.exists(candidate)) {
+      File f = SD_MMC.open(candidate.c_str(), FILE_READ);
+      if (f) {
+        size_t len = f.size();
+        if (len > 0 && len < 262144) {
+          size_t n = f.read(coverJpgBuf, len);
+          if (n == len && decodeCoverJpgBuffer(coverJpgBuf, len)) {
+            lastCoverKey = "SD_DIR|" + candidate;
+            f.close();
+            return;
+          }
+        }
+        f.close();
+      }
+    }
+  }
+}
+
+void playSdTrackAtIndex(int idx) {
+  if (!sdMounted || !sdQueue || idx < 0 || idx >= sdQueueCount) return;
+  sdQueueIdx = idx;
+  String path = String(sdQueue[idx]);
+
+  audio.stopSong();
+  if (slimClient.connected()) {
+    sendSlimStat("STMf");
+  }
+
+  loadSdCoverArt(path);
+
+  if (audio.connecttoFS(SD_MMC, path.c_str())) {
+    playingFromSd = true;
+    isPlaying = true;
+    int slash = path.lastIndexOf('/');
+    String fileName = (slash >= 0) ? path.substring(slash + 1) : path;
+    int dot = fileName.lastIndexOf('.');
+    if (dot > 0) fileName = fileName.substring(0, dot);
+
+    trackTitle  = fileName;
+    trackArtist = extractArtistAlbumFromPath(path);
+    uiNeedsSync = true;
+  }
+}
+
+// Automatically receives ID3v2 / Vorbis tags from ESP32-audioI2S
+void audio_id3data(const char* info) {
+  if (!playingFromSd || info == nullptr) return;
+  String line(info);
+  if (line.startsWith("Title: ")) {
+    String t = line.substring(7);
+    t.trim();
+    if (t.length() > 0) {
+      trackTitle = t;
+      uiNeedsSync = true;
+    }
+  } else if (line.startsWith("Artist: ")) {
+    String a = line.substring(8);
+    a.trim();
+    if (a.length() > 0) {
+      int sep = trackArtist.indexOf(" • ");
+      if (sep > 0) {
+        trackArtist = a + trackArtist.substring(sep);
+      } else {
+        trackArtist = a;
+      }
+      uiNeedsSync = true;
+    }
+  }
+}
+
+void loadSdFolderCover(const String& trackPath) {
+  if (!sdMounted || !coverJpgBuf || !coverRgbBuf) return;
+  int slash = trackPath.lastIndexOf('/');
+  String folder = (slash > 0) ? trackPath.substring(0, slash) : "/";
+  String coverKey = "SD|" + folder;
+  if (coverKey == lastCoverKey) return;
+  lastCoverKey = coverKey;
+
+  const char* names[4] = { "/folder.jpg", "/cover.jpg", "/Folder.jpg", "/Cover.jpg" };
+  String foundPath = "";
+  for (int i = 0; i < 4; i++) {
+    String candidate = (folder == "/") ? String(names[i]) : (folder + String(names[i]));
+    if (SD_MMC.exists(candidate)) {
+      foundPath = candidate;
+      break;
+    }
+  }
+
+  // Clear previous cover (e.g., SomaFM logo) if folder has no cover.jpg/folder.jpg
+  memset(coverRgbBuf, 0, 360 * 360 * sizeof(uint16_t));
+  coverNeedsRedraw = true;
+  if (foundPath.length() == 0) return;
+
+  File f = SD_MMC.open(foundPath, FILE_READ);
+  if (!f) return;
+  size_t len = f.size();
+  if (len > 0 && len < 262144) {
+    size_t n = f.read(coverJpgBuf, len);
+    if (n == len && coverJpgBuf[0] == 0xFF && coverJpgBuf[1] == 0xD8) {
+      uint8_t workBuf[4096];
+      JDEC jdec;
+      JpgMemCtx ctx = { coverJpgBuf, len, 0 };
+      if (jd_prepare(&jdec, jpgInputCb, workBuf, sizeof(workBuf), &ctx) == JDR_OK) {
+        if (jd_decomp(&jdec, jpgOutputCb, 0) == JDR_OK) {
+          coverNeedsRedraw = true;
+        }
+      }
+    }
+  }
+  f.close();
+}
+
+// Parse Lyrion JSON-RPC list responses (favorites_loop, radios_loop, albums_loop, etc.)
+void parseLmsBrowseResponse(const String& json, const String& cmdType) {
+  browseCount = 0;
+  int loopIdx = json.indexOf("_loop\":[");
+  if (loopIdx < 0) return;
+
+  int pos = loopIdx + 8;
+  while (pos < (int)json.length() && browseCount < MAX_BROWSE_ITEMS) {
+    int objStart = json.indexOf('{', pos);
+    if (objStart < 0) break;
+    int depth = 0, objEnd = -1;
+    for (int i = objStart; i < (int)json.length(); i++) {
+      if (json.charAt(i) == '{') depth++;
+      else if (json.charAt(i) == '}') {
+        depth--;
+        if (depth == 0) { objEnd = i; break; }
+      }
+    }
+    if (objEnd < 0) break;
+
+    String itemJson = json.substring(objStart, objEnd + 1);
+    pos = objEnd + 1;
+
+    String name = extractJsonField(itemJson, "name");
+    if (name.length() == 0) name = extractJsonField(itemJson, "title");
+    if (name.length() == 0) name = extractJsonField(itemJson, "album");
+    if (name.length() == 0) name = extractJsonField(itemJson, "artist");
+    if (name.length() == 0) name = extractJsonField(itemJson, "playlist");
+
+    String id = extractJsonField(itemJson, "id");
+    if (id.length() == 0) {
+      int idPos = itemJson.indexOf("\"id\":");
+      if (idPos >= 0) {
+        int s = idPos + 5;
+        while (s < (int)itemJson.length() && isDigit(itemJson.charAt(s))) {
+          id += itemJson.charAt(s++);
+        }
+      }
+    }
+
+    String itemCmd = extractJsonField(itemJson, "cmd");
+    if (itemCmd.length() == 0) itemCmd = cmdType;
+
+    String itemType = extractJsonField(itemJson, "type");
+    bool hasSub = (itemJson.indexOf("\"hasitems\":1") >= 0) ||
+                  (itemJson.indexOf("\"hasitems\":\"1\"") >= 0) ||
+                  (cmdType == "root_radio") ||
+                  (itemType == "xmlbrowser") ||
+                  (itemType == "folder") ||
+                  (cmdType == "albums") || (cmdType == "artists");
+
+    bool playable = !hasSub || (itemType == "audio") || (itemType == "track");
+
+    if (name.length() > 0) {
+      String prefix = hasSub ? (LV_SYMBOL_DIRECTORY " ") : (LV_SYMBOL_PLAY " ");
+      setBrowseEntry(browseCount++, prefix + name, id, itemCmd, hasSub, playable);
+    }
+  }
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+void fetchLmsBrowseList(const String& cmd, const String& itemId) {
+  String rpc;
+  if (cmd == "root_radio") {
+    rpc = "[\"radios\",0,40]";
+  } else if (cmd == "favorites") {
+    rpc = (itemId.length() > 0)
+            ? "[\"favorites\",\"items\",0,40,\"item_id:" + itemId + "\"]"
+            : "[\"favorites\",\"items\",0,40]";
+  } else if (cmd == "playlists") {
+    rpc = "[\"playlists\",0,40]";
+  } else if (cmd == "albums") {
+    rpc = (itemId.length() > 0)
+            ? "[\"albums\",0,40,\"artist_id:" + itemId + "\"]"
+            : "[\"albums\",0,40]";
+  } else if (cmd == "artists") {
+    rpc = "[\"artists\",0,40]";
+  } else {
+    // Radio plugins (local, soma, etc.)
+    rpc = (itemId.length() > 0)
+            ? "[\"" + cmd + "\",\"items\",0,40,\"item_id:" + itemId + "\"]"
+            : "[\"" + cmd + "\",\"items\",0,40]";
+  }
+
+  String resp = sendLmsJsonRpc(rpc);
+  parseLmsBrowseResponse(resp, cmd);
+}
+
+void buildRoundSqueezeboxUI() {
+  lv_obj_t* scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B1320), 0);
+
+  // Allocate 360x360 RGB565 buffer in OPI PSRAM
+  if (!coverJpgBuf) coverJpgBuf = (uint8_t*)ps_malloc(262144);
+  if (!coverRgbBuf) {
+    coverRgbBuf = (uint16_t*)ps_malloc(360 * 360 * sizeof(uint16_t));
+    if (coverRgbBuf) {
+      memset(coverRgbBuf, 0, 360 * 360 * sizeof(uint16_t));
+      memset(&coverImgDsc, 0, sizeof(coverImgDsc));
+      coverImgDsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+      coverImgDsc.header.w  = 360;
+      coverImgDsc.header.h  = 360;
+      coverImgDsc.data_size = 360 * 360 * sizeof(uint16_t);
+      coverImgDsc.data      = (const uint8_t*)coverRgbBuf;
+    }
+  }
+  if (coverRgbBuf) {
+    img_cover = lv_img_create(scr);
+    lv_img_set_src(img_cover, &coverImgDsc);
+    lv_obj_center(img_cover);
+  }
+
+  // Outer Circular Volume Arc (344x344 centered on 360x360 dial)
+  arc_vol = lv_arc_create(scr);
+  lv_obj_set_size(arc_vol, 344, 344);
+  lv_obj_center(arc_vol);
+  lv_arc_set_rotation(arc_vol, 135);
+  lv_arc_set_bg_angles(arc_vol, 0, 270);
+  lv_arc_set_range(arc_vol, 0, 100);
+  lv_arc_set_value(arc_vol, curVolume);
+  lv_obj_remove_style(arc_vol, NULL, LV_PART_KNOB);
+  lv_obj_clear_flag(arc_vol, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(arc_vol, 10, LV_PART_MAIN);
+  lv_obj_set_style_arc_color(arc_vol, lv_color_hex(0x1E2D42), LV_PART_MAIN);
+  lv_obj_set_style_arc_width(arc_vol, 10, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(arc_vol, lv_color_hex(0x00D4FF), LV_PART_INDICATOR);
+
+  // Top Lyrion Server Pill
+  lbl_server = lv_label_create(scr);
+  lv_obj_set_width(lbl_server, 200);
+  lv_label_set_long_mode(lbl_server, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_align(lbl_server, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(lbl_server, lv_color_hex(0x5BC0EB), 0);
+  lv_label_set_text(lbl_server, lmsName);
+  lv_obj_align(lbl_server, LV_ALIGN_TOP_MID, 0, 46);
+
+  // Track Title (Scrolling Marquee for Long Song Names)
+  lbl_title = lv_label_create(scr);
+  lv_obj_set_width(lbl_title, 260);
+  lv_label_set_long_mode(lbl_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
+  lv_obj_set_style_text_align(lbl_title, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(lbl_title, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_text_font(lbl_title, &lv_font_montserrat_14, 0);
+  lv_label_set_text(lbl_title, trackTitle.c_str());
+  lv_obj_align(lbl_title, LV_ALIGN_CENTER, 0, -48);
+
+  // Artist Name
+  lbl_artist = lv_label_create(scr);
+  lv_obj_set_width(lbl_artist, 240);
+  lv_label_set_long_mode(lbl_artist, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_align(lbl_artist, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(lbl_artist, lv_color_hex(0xA8B8D0), 0);
+  lv_label_set_text(lbl_artist, trackArtist.c_str());
+  lv_obj_align(lbl_artist, LV_ALIGN_CENTER, 0, -16);
+
+  // Center Play/Pause Touch Button
+  btn_play = lv_btn_create(scr);
+  lv_obj_set_size(btn_play, 74, 74);
+  lv_obj_set_style_radius(btn_play, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(btn_play, lv_color_hex(0x093A5D), 0);
+  lv_obj_set_style_border_width(btn_play, 2, 0);
+  lv_obj_set_style_border_color(btn_play, lv_color_hex(0x00D4FF), 0);
+  lv_obj_align(btn_play, LV_ALIGN_CENTER, 0, 44);
+  lv_obj_add_event_cb(btn_play, on_btn_play_clicked, LV_EVENT_CLICKED, NULL);
+
+  lbl_play_icon = lv_label_create(btn_play);
+  lv_label_set_text(lbl_play_icon, LV_SYMBOL_PLAY);
+  lv_obj_set_style_text_font(lbl_play_icon, &lv_font_montserrat_14, 0);
+  lv_obj_center(lbl_play_icon);
+
+  // Previous Track Button (|<)
+  lv_obj_t* btn_prev = lv_btn_create(scr);
+  lv_obj_set_size(btn_prev, 54, 54);
+  lv_obj_set_style_radius(btn_prev, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(btn_prev, lv_color_hex(0x162235), 0);
+  lv_obj_align(btn_prev, LV_ALIGN_CENTER, -84, 44);
+  lv_obj_add_event_cb(btn_prev, on_btn_prev_clicked, LV_EVENT_CLICKED, NULL);
+  lv_obj_t* lbl_prev = lv_label_create(btn_prev);
+  lv_label_set_text(lbl_prev, LV_SYMBOL_PREV);
+  lv_obj_center(lbl_prev);
+
+  // Next Track Button (>|)
+  lv_obj_t* btn_next = lv_btn_create(scr);
+  lv_obj_set_size(btn_next, 54, 54);
+  lv_obj_set_style_radius(btn_next, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(btn_next, lv_color_hex(0x162235), 0);
+  lv_obj_align(btn_next, LV_ALIGN_CENTER, 84, 44);
+  lv_obj_add_event_cb(btn_next, on_btn_next_clicked, LV_EVENT_CLICKED, NULL);
+  lv_obj_t* lbl_next = lv_label_create(btn_next);
+  lv_label_set_text(lbl_next, LV_SYMBOL_NEXT);
+  lv_obj_center(lbl_next);
+
+  // Bottom Volume Readout
+  lbl_vol = lv_label_create(scr);
+  lv_obj_set_style_text_color(lbl_vol, lv_color_hex(0x00D4FF), 0);
+  lv_label_set_text_fmt(lbl_vol, "VOL %d%%", curVolume);
+  lv_obj_align(lbl_vol, LV_ALIGN_BOTTOM_MID, 0, -28);
+
+  // Tap top server label or MENU button on Now Playing to open Library/Menu
+  lv_obj_t* btn_menu = lv_btn_create(scr);
+  lv_obj_set_size(btn_menu, 92, 30);
+  lv_obj_set_style_radius(btn_menu, 15, 0);
+  lv_obj_set_style_bg_color(btn_menu, lv_color_hex(0x093A5D), 0);
+  lv_obj_set_style_border_width(btn_menu, 1, 0);
+  lv_obj_set_style_border_color(btn_menu, lv_color_hex(0x00D4FF), 0);
+  lv_obj_align(btn_menu, LV_ALIGN_TOP_MID, 0, 38);
+  lv_obj_add_event_cb(btn_menu, on_open_menu_clicked, LV_EVENT_CLICKED, NULL);
+  lv_obj_t* lbl_menu_btn = lv_label_create(btn_menu);
+  lv_label_set_text(lbl_menu_btn, LV_SYMBOL_LIST " MENU");
+  lv_obj_center(lbl_menu_btn);
+  lv_obj_align(lbl_server, LV_ALIGN_TOP_MID, 0, 74);
+
+  // Full-Screen Round Menu & Browser Overlay (Initially Hidden)
+  menu_panel = lv_obj_create(scr);
+  lv_obj_set_size(menu_panel, 360, 360);
+  lv_obj_center(menu_panel);
+  lv_obj_set_style_radius(menu_panel, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(menu_panel, lv_color_hex(0x0B1320), 0);
+  lv_obj_set_style_border_width(menu_panel, 2, 0);
+  lv_obj_set_style_border_color(menu_panel, lv_color_hex(0x00D4FF), 0);
+  lv_obj_clear_flag(menu_panel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(menu_panel, LV_OBJ_FLAG_HIDDEN);
+
+  // Top Back / Close Button
+  lv_obj_t* btn_back = lv_btn_create(menu_panel);
+  lv_obj_set_size(btn_back, 110, 32);
+  lv_obj_set_style_radius(btn_back, 16, 0);
+  lv_obj_set_style_bg_color(btn_back, lv_color_hex(0x162235), 0);
+  lv_obj_align(btn_back, LV_ALIGN_TOP_MID, 0, 14);
+  lv_obj_add_event_cb(btn_back, on_menu_back_clicked, LV_EVENT_CLICKED, NULL);
+  lbl_menu_header = lv_label_create(btn_back);
+  lv_label_set_text(lbl_menu_header, LV_SYMBOL_CLOSE " CLOSE");
+  lv_obj_center(lbl_menu_header);
+
+  // 5 Scrollable Rows (Knob scrolls, Touch selects)
+  for (int r = 0; r < 5; r++) {
+    menu_row_btns[r] = lv_btn_create(menu_panel);
+    lv_obj_set_size(menu_row_btns[r], 266, 38);
+    lv_obj_set_style_radius(menu_row_btns[r], 10, 0);
+    lv_obj_set_style_border_width(menu_row_btns[r], 1, 0);
+    lv_obj_align(menu_row_btns[r], LV_ALIGN_TOP_MID, 0, 56 + (r * 44));
+    lv_obj_add_event_cb(menu_row_btns[r], on_menu_row_clicked, LV_EVENT_CLICKED, (void*)(intptr_t)r);
+
+    menu_row_lbls[r] = lv_label_create(menu_row_btns[r]);
+    lv_obj_set_width(menu_row_lbls[r], 246);
+    lv_label_set_long_mode(menu_row_lbls[r], LV_LABEL_LONG_DOT);
+    lv_obj_align(menu_row_lbls[r], LV_ALIGN_LEFT_MID, 6, 0);
+  }
+
+  // Register 100ms UI sync timer inside LVGL task
+  lv_timer_create(ui_refresh_timer_cb, 100, NULL);
+}
+
+bool downloadAndDecodeCover(const String& coverUrl) {
+  if (!coverJpgBuf || !coverRgbBuf || !lmsFound || WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  if (!http.begin(coverUrl)) return false;
+  http.setTimeout(1500);
+  int code = http.GET();
+  int len = http.getSize();
+  bool ok = false;
+  if (code == 200 && len > 0 && len < 262144) {
+    WiFiClient* stream = http.getStreamPtr();
+    int totalRead = 0;
+    unsigned long t0 = millis();
+    while (totalRead < len && millis() - t0 < 2000) {
+      audio.loop();
+      int avail = stream->available();
+      if (avail > 0) {
+        int r = stream->readBytes(coverJpgBuf + totalRead, min(avail, len - totalRead));
+        totalRead += r;
+      } else {
+        delay(2);
+      }
+    }
+    if (totalRead == len && coverJpgBuf[0] == 0xFF && coverJpgBuf[1] == 0xD8) {
+      uint8_t workBuf[4096];
+      JDEC jdec;
+      JpgMemCtx ctx = { coverJpgBuf, (size_t)len, 0 };
+      if (jd_prepare(&jdec, jpgInputCb, workBuf, sizeof(workBuf), &ctx) == JDR_OK) {
+        if (jd_decomp(&jdec, jpgOutputCb, 0) == JDR_OK) {
+          coverNeedsRedraw = true;
+          ok = true;
+        }
+      }
+    }
+  }
+  http.end();
+  return ok;
+}
+
+void fetchLyrionNowPlaying() {
+  if (playingFromSd) return;
+  String resp = sendLmsJsonRpc("[\"status\",\"-\",1,\"tags:alKu\"]");
+  if (resp.length() == 0) return;
+
+  String mode = extractJsonField(resp, "mode");
+  if (mode.length() > 0) {
+    isPlaying = (mode == "play");
+  }
+
+  // Sync exact 0..100% volume from Lyrion status for BOTH self and remote players
+  if (millis() - lastVolSentMs > 800) {
+    int mvPos = resp.indexOf("\"mixer volume\":");
+    if (mvPos >= 0) {
+      int remoteVol = resp.substring(mvPos + 15).toInt();
+      if (remoteVol >= 0 && remoteVol <= 100 && remoteVol != curVolume) {
+        curVolume = remoteVol;
+        if (activeTargetId[0] == '\0') {
+          audio.setVolume(map(curVolume, 0, 100, 0, 21));
+        }
+      }
+    }
+  }
+
+  String title  = extractJsonField(resp, "title");
+  String rTitle = extractJsonField(resp, "remote_title");
+  String artist = extractJsonField(resp, "artist");
+
+  if (title.length() > 0) {
+    trackTitle = title;
+  } else if (rTitle.length() > 0) {
+    trackTitle = rTitle;
+  } else {
+    trackTitle = isPlaying ? "Streaming..." : "Ready to Play";
+  }
+
+  if (artist.length() > 0) {
+    trackArtist = artist;
+  } else if (rTitle.length() > 0 && title.length() > 0 && rTitle != title) {
+    trackArtist = rTitle; // Radio station name (e.g. "SomaFM: Drone Zone")
+  } else {
+    trackArtist = (activeTargetName[0] != '\0') ? String(activeTargetName) : String(PLAYER_NAME);
+  }
+
+  String artUrl    = extractJsonField(resp, "artwork_url");
+  String coverId   = extractJsonField(resp, "coverid");
+  String streamUrl = extractJsonField(resp, "url");
+
+  // Strip query parameters from artUrl so dynamic cache-busters don't cause 5-second cover flicker!
+  String cleanArt = artUrl;
+  int qPos = cleanArt.indexOf('?');
+  if (qPos > 0) cleanArt = cleanArt.substring(0, qPos);
+
+  String coverKey = String(getTargetPlayerId()) + "|" + trackTitle + "|" + cleanArt + "|" + coverId;
+
+  if (coverKey != lastCoverKey) {
+    int sdParamPos = streamUrl.indexOf(":8080/sd?p=");
+    if (sdParamPos >= 0 && sdMounted) {
+      String encodedP = streamUrl.substring(sdParamPos + 11);
+      String decodedP = "";
+      for (int i = 0; i < (int)encodedP.length(); i++) {
+        if (encodedP.charAt(i) == '%' && i + 2 < (int)encodedP.length()) {
+          char hex[3] = { encodedP.charAt(i + 1), encodedP.charAt(i + 2), 0 };
+          decodedP += (char)strtol(hex, nullptr, 16);
+          i += 2;
+        } else {
+          decodedP += encodedP.charAt(i);
+        }
+      }
+      loadSdCoverArt(decodedP);
+    } else if (isPlaying || title.length() > 0 || rTitle.length() > 0) {
+      String url = "http://" + lmsIP.toString() + ":" + String(lmsHttpPort) +
+                   "/music/current/cover_360x360_o.jpg?player=" + String(getTargetPlayerId()) +
+                   "&t=" + String(millis());
+      if (downloadAndDecodeCover(url)) {
+        lastCoverKey = coverKey;
+      }
+    } else if (coverRgbBuf) {
+      memset(coverRgbBuf, 0, 360 * 360 * sizeof(uint16_t));
+      coverNeedsRedraw = true;
+    }
+  }
+
+  uiNeedsSync = true;
+}
+
+
+
+void loadOrCreateSdSettings() {
+  if (!sdMounted) {
+    Serial.println("[CFG] SD not mounted, using default settings");
+    return;
+  }
+
+  const char* cfgPath = "/00-Settings.txt";
+  if (!SD_MMC.exists(cfgPath)) {
+    File f = SD_MMC.open(cfgPath, FILE_WRITE);
+    if (f) {
+      f.println("# Waveshare Lyrion Knob Configuration");
+      f.println("# Eject USB Drive Mode after saving changes.");
+      f.println("");
+      f.println("# Enter your network details");
+      f.println("WIFI_SSID=YOUR_WIFI_SSID");
+      f.println("WIFI_PASS=YOUR_WIFI_PASSWORD");
+      f.println("# Your Lyrion Players name displayed in the network");
+      f.println("PLAYER_NAME=Waveshare-Knob");
+      f.close();
+      Serial.println("[CFG] Created default /00-Settings.txt on SD card");
+    } else {
+      Serial.println("[CFG] Failed to create /00-Settings.txt");
+    }
+    return;
+  }
+
+  File f = SD_MMC.open(cfgPath, FILE_READ);
+  if (!f) return;
+
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0 || line.startsWith("#") || line.startsWith(";")) continue;
+
+    int eq = line.indexOf('=');
+    if (eq <= 0) continue;
+
+    String key = line.substring(0, eq);
+    String val = line.substring(eq + 1);
+    key.trim();
+
+    // Strip optional inline comment (e.g. "WIFI_SSID=mywifi # comment")
+    int hashPos = val.indexOf(" #");
+    if (hashPos >= 0) val = val.substring(0, hashPos);
+    val.trim();
+
+    // Strip optional surrounding quotes
+    if (val.length() >= 2 && val.startsWith("\"") && val.endsWith("\"")) {
+      val = val.substring(1, val.length() - 1);
+    }
+
+    if (key.equalsIgnoreCase("WIFI_SSID")) {
+      snprintf(WIFI_SSID, sizeof(WIFI_SSID), "%s", val.c_str());
+    } else if (key.equalsIgnoreCase("WIFI_PASS")) {
+      snprintf(WIFI_PASS, sizeof(WIFI_PASS), "%s", val.c_str());
+    } else if (key.equalsIgnoreCase("PLAYER_NAME") && val.length() > 0) {
+      snprintf(PLAYER_NAME, sizeof(PLAYER_NAME), "%s", val.c_str());
+    }
+  }
+  f.close();
+  Serial.printf("[CFG] Loaded /00-Settings.txt -> SSID='%s', PLAYER='%s'\n", WIFI_SSID, PLAYER_NAME);
+}
+
+String urlEncodePath(const String& str) {
+  String encoded = "";
+  char hex[4];
+  for (size_t i = 0; i < str.length(); i++) {
+    uint8_t c = (uint8_t)str.charAt(i);
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+      encoded += (char)c;
+    } else {
+      snprintf(hex, sizeof(hex), "%%%02X", c);
+      encoded += hex;
+    }
+  }
+  return encoded;
+}
+
+String getAudioMimeType(const String& path) {
+  String p = path;
+  p.toLowerCase();
+  if (p.endsWith(".mp3"))  return "audio/mpeg";
+  if (p.endsWith(".flac")) return "audio/flac";
+  if (p.endsWith(".ogg"))  return "audio/ogg";
+  if (p.endsWith(".m4a") || p.endsWith(".aac")) return "audio/mp4";
+  if (p.endsWith(".wav"))  return "audio/wav";
+  return "application/octet-stream";
+}
+
+void syncVolumeIfDirty() {
+  unsigned long now = millis();
+  if (volDirty && (now - lastVolSentMs >= 120)) {
+    volDirty = false;
+    lastVolSentMs = now;
+    int v = curVolume;
+    if (activeTargetId[0] == '\0') {
+      audio.setVolume(map(v, 0, 100, 0, 21));
+    }
+    sendLmsJsonRpc("[\"mixer\",\"volume\"," + String(v) + "]");
+    uiNeedsSync = true;
+  }
+}
+
+void handleSdHttpRequest() {
+  if (!sdMounted || usbMscActive || !sdHttpServer.hasArg("p")) {
+    sdHttpServer.send(404, "text/plain", "Not available");
+    return;
+  }
+  String reqPath = sdHttpServer.arg("p");
+  if (!reqPath.startsWith("/")) reqPath = "/" + reqPath;
+  if (reqPath.indexOf("..") >= 0 || !SD_MMC.exists(reqPath.c_str())) {
+    sdHttpServer.send(404, "text/plain", "File not found");
+    return;
+  }
+
+  File f = SD_MMC.open(reqPath.c_str(), FILE_READ);
+  if (!f || f.isDirectory()) {
+    if (f) f.close();
+    sdHttpServer.send(404, "text/plain", "Invalid file");
+    return;
+  }
+
+  size_t fileSize = f.size();
+  sdHttpServer.setContentLength(fileSize);
+  sdHttpServer.send(200, getAudioMimeType(reqPath), "");
+
+  WiFiClient client = sdHttpServer.client();
+  uint8_t buf[2048];
+  while (f.available() && client.connected()) {
+    size_t n = f.read(buf, sizeof(buf));
+    if (n > 0) {
+      client.write(buf, n);
+    }
+    // Keep Slimproto heartbeat & audio loop alive during HTTP file transfer!
+    audio.loop();
+    handleMenuActionsInLoop();
+    syncVolumeIfDirty();
+    if (millis() - lastStatMs >= 4000) {
+      lastStatMs = millis();
+      sendSlimStat("STMt");
+    }
+    handleSlimServerFrame();
+  }
+  f.close();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  browseItems = (BrowseEntry*)ps_calloc(MAX_BROWSE_ITEMS, sizeof(BrowseEntry));
+  sdQueue     = (char (*)[160])ps_calloc(MAX_BROWSE_ITEMS, 160);
+  Serial.printf("[MEM] Free internal DMA RAM: %u bytes\n", heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+
+
+  // 1. Route PCM5100A Stereo DAC to ESP32-S3 (GPIO 0 = HIGH) & Configure I2S
+  pinMode(I2S_SWITCH_PIN, OUTPUT);
+  digitalWrite(I2S_SWITCH_PIN, HIGH);
+
+  audio.setPinout(I2S_BCLK_PIN, I2S_WS_PIN, I2S_DOUT_PIN);
+  audio.setVolume(map(curVolume, 0, 100, 0, 21));
+
+  SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN, SD_D1_PIN, SD_D2_PIN, SD_D3_PIN);
+  if (SD_MMC.begin("/sdcard", true, false, 20000)) { // true = 1-bit SDMMC (avoids GPIO 42 JTAG contention & AudioBuffer corruption!)
+    sdMounted = true;
+    Serial.printf("[SD] Mounted FAT32 card 1-bit (%llu MB)\n", SD_MMC.cardSize() / (1024ULL * 1024ULL));
+    loadOrCreateSdSettings();
+  } else {
+    Serial.println("[SD] Mount failed or no card");
+  }
+
+  // 2. Initialize Touch, SH8601 360x360 QSPI Display, Backlight & LVGL UI
+  Touch_Init();
+  lcd_lvgl_Init();
+  lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);
+  delay(80);
+  buildRoundSqueezeboxUI();
+
+  // 3. Initialize Rotary Encoder (GPIO 8 / GPIO 7)
+  knob_config_t kcfg = {
+    .gpio_encoder_a = ENCODER_A_PIN,
+    .gpio_encoder_b = ENCODER_B_PIN,
+  };
+  s_knob = iot_knob_create(&kcfg);
+  if (s_knob != nullptr) {
+    iot_knob_register_cb(s_knob, KNOB_LEFT, on_knob_left, NULL);
+    iot_knob_register_cb(s_knob, KNOB_RIGHT, on_knob_right, NULL);
+  }
+
+  // 4. Connect to Wi-Fi
+  WiFi.mode(WIFI_STA);
+  if (strlen(WIFI_SSID) > 0 && strcmp(WIFI_SSID, "YOUR_WIFI_SSID") != 0) {
+    trackTitle  = String(PLAYER_NAME);
+    trackArtist = "Connecting Wi-Fi...";
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    sdHttpServer.on("/sd", HTTP_GET, handleSdHttpRequest);
+    sdHttpServer.begin();
+  } else {
+    trackTitle  = "Go to: Menu - Settings - USB Drive Mode";
+    trackArtist = "Edit 00-Settings.txt";
+  }
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(playerId, sizeof(playerId), "%02x:%02x:%02x:%02x:%02x:%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void loop() {
+  if (pendingUsbToggle) {
+    pendingUsbToggle = false;
+    if (usbMscActive) disableUsbMassStorage();
+    else enableUsbMassStorage();
+  }
+  if (usbMscActive) {
+    delay(5);
+    return;
+  }
+  audio.loop();
+  unsigned long now = millis();
+
+  // Always handle Menu, Settings, USB Drive Mode & SD Card controls BEFORE checking Wi-Fi!
+  handleMenuActionsInLoop();
+
+  if (pendingSdToggle) {
+    pendingSdToggle = false;
+    audio.pauseResume();
+    isPlaying = audio.isRunning();
+    uiNeedsSync = true;
+  }
+  if (pendingLmsTransport != 0) {
+    int act = pendingLmsTransport;
+    pendingLmsTransport = 0;
+    if (act == 1) {
+      Serial.println("[UI] Sending PLAY");
+      sendLmsJsonRpc("[\"play\"]");
+    } else if (act == 4) {
+      Serial.println("[UI] Sending PAUSE/STOP");
+      sendLmsJsonRpc("[\"pause\",1]");
+    } else if (act == 2) {
+      sendLmsJsonRpc("[\"button\",\"jump_rew\"]");
+    } else if (act == 3) {
+      sendLmsJsonRpc("[\"button\",\"jump_fwd\"]");
+    }
+    lastMetaMs = 0;
+  }
+  if (pendingSdStep != 0 && playingFromSd && sdQueueCount > 0) {
+    int step = pendingSdStep;
+    pendingSdStep = 0;
+    int nextIdx = (sdQueueIdx + step + sdQueueCount) % sdQueueCount;
+    playSdTrackAtIndex(nextIdx);
+  }
+  // Automatically advance to next track in folder whenever current track finishes naturally
+  if (playingFromSd && isPlaying && !audio.isRunning() && sdQueueCount > 0) {
+    int nextIdx = (sdQueueIdx + 1) % sdQueueCount;
+    playSdTrackAtIndex(nextIdx);
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    delay(20);
+    return;
+  }
+
+  sdHttpServer.handleClient();
+
+  // 1. Auto-discover Lyrion Music Server via UDP port 3483
+  if (!lmsFound) {
+    if (now - lastDiscoverMs >= 3000 || lastDiscoverMs == 0) {
+      lastDiscoverMs = now;
+      trackArtist = "Scanning for LMS...";
+      uiNeedsSync = true;
+      discoverLyrionServer();
+    }
+    delay(15);
+    return;
+  }
+
+  // 2. Maintain Slimproto TCP Connection (Port 3483)
+  if (!slimClient.connected()) {
+    if (slimClient.connect(lmsIP, 3483)) {
+      sendSlimHelo();
+      sendSlimStat("STAT");
+      lastMetaMs = 0;
+      uiNeedsSync = true;
+    } else {
+      lmsFound = false;
+      delay(500);
+      return;
+    }
+  }
+
+  handleSlimServerFrame();
+
+  // 3. Sync Rotary Knob Volume to Local I2S DAC + Lyrion Server
+  syncVolumeIfDirty();
+
+  // 4. Periodic Slimproto Heartbeat (5s) & Now-Playing Metadata Refresh (3s)
+  if (now - lastStatMs >= 5000) {
+    lastStatMs = now;
+    sendSlimStat("STMt");
+  }
+  if (now - lastMetaMs >= 3000) {
+    lastMetaMs = now;
+    fetchLyrionNowPlaying();
+  }
+
+  if (!playingFromSd) {
+    if (now - lastStatMs >= 5000) {
+      lastStatMs = now;
+      sendSlimStat("STMt");
+    }
+    if (now - lastMetaMs >= 5000) {
+      lastMetaMs = now;
+      fetchLyrionNowPlaying();
+    }
+  }
+
+}
