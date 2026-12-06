@@ -5,6 +5,14 @@ A squeezebox(lite) implementation for the Waveshare Knob ESP32-S3 1.8 inch Devel
 
 ## Requirements
 
+a Waveshare ESP32-S3 1.8inch Knob Display Development Board
+
+*(eg https://www.amazon.nl/dp/B0FLYHF8KZ)*
+
+a 32GB microSD card - formatted MBR, FAT32 *(larger cards are supported, but I did not test it)*
+
+a Lyrion Music Server (https://en.wikipedia.org/wiki/Lyrion_Music_Server)
+
 ### Install with Arduino IDE:
 ```text
 sudo apt update
