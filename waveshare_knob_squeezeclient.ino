@@ -200,6 +200,26 @@ int         browseDepth = 0;
 
 uint8_t     lcdBrightnessPct = 100;
 uint8_t     coverDimPct      = 45;
+volatile bool screenAsleep     = false;
+volatile bool pendingWakeScreen = false;
+static lv_obj_t* wake_overlay   = nullptr;
+unsigned long sleepEnteredMs    = 0;
+
+void sleepScreenNow() {
+  screenAsleep = true;
+  sleepEnteredMs = millis();
+  setUpdutySubdivide(0);
+}
+
+void wakeScreenNow() {
+  if (!screenAsleep) return;
+  if (millis() - sleepEnteredMs < 500) return; // Ignore finger-release right after long-press/swipe
+  screenAsleep = false;
+  uint8_t pwm = (uint8_t)((lcdBrightnessPct * 255) / 100);
+  if (pwm == 0) pwm = 64;
+  setUpdutySubdivide(pwm);
+  uiNeedsSync = true;
+}
 
 // --- Cover Art PSRAM Buffers & Built-in TJpgD Decoder ---
 static uint8_t*     coverJpgBuf      = nullptr;
@@ -256,6 +276,10 @@ static int jpgOutputCb(JDEC* jd, void* bitmap, JRECT* rect) {
 static knob_handle_t s_knob = nullptr;
 
 static void on_knob_left(void* arg, void* data) {
+  if (screenAsleep) {
+    pendingWakeScreen = true;
+    return;
+  }
   if (activeScreen == SCREEN_MENU) {
     if (browseCount > 0) {
       menuIndex = (menuIndex - 1 + browseCount) % browseCount;
@@ -271,6 +295,10 @@ static void on_knob_left(void* arg, void* data) {
 }
 
 static void on_knob_right(void* arg, void* data) {
+  if (screenAsleep) {
+    pendingWakeScreen = true;
+    return;
+  }
   if (activeScreen == SCREEN_MENU) {
     if (browseCount > 0) {
       menuIndex = (menuIndex + 1) % browseCount;
@@ -564,6 +592,7 @@ void handleSlimServerFrame() {
 
 // --- Touch Button Handlers (Execute Inside LVGL Task) ---
 static void on_btn_play_clicked(lv_event_t* e) {
+  if (screenAsleep) { wakeScreenNow(); return; }
   if (usbMscActive) {
     pendingUsbToggle = true;
     return;
@@ -579,6 +608,7 @@ static void on_btn_play_clicked(lv_event_t* e) {
 }
 
 static void on_btn_prev_clicked(lv_event_t* e) {
+  if (screenAsleep) { wakeScreenNow(); return; }
   if (playingFromSd && sdQueueCount > 0) {
     pendingSdStep = -1;
     return;
@@ -587,6 +617,7 @@ static void on_btn_prev_clicked(lv_event_t* e) {
 }
 
 static void on_btn_next_clicked(lv_event_t* e) {
+  if (screenAsleep) { wakeScreenNow(); return; }
   if (playingFromSd && sdQueueCount > 0) {
     pendingSdStep = 1;
     return;
@@ -615,6 +646,8 @@ void audio_info(const char* info) {
 
 static lv_obj_t* menu_panel      = nullptr;
 static lv_obj_t* lbl_menu_header = nullptr;
+static lv_obj_t* arc_menu_scroll = nullptr;
+static lv_obj_t* lbl_menu_count  = nullptr;
 static lv_obj_t* menu_row_btns[5];
 static lv_obj_t* menu_row_lbls[5];
 static int renderedRowIdx[5] = { -1, -1, -1, -1, -1 };
@@ -624,6 +657,7 @@ volatile bool    pendingMenuBack = false;
 volatile bool    pendingOpenMenu = false;
 
 static void on_open_menu_clicked(lv_event_t* e) {
+  if (screenAsleep) { wakeScreenNow(); return; }
   pendingOpenMenu = true;
 }
 
@@ -631,9 +665,12 @@ static void on_menu_back_clicked(lv_event_t* e) {
   pendingMenuBack = true;
 }
 
+static bool menuDragActive = false;
+
 static void on_menu_row_clicked(lv_event_t* e) {
+  if (menuDragActive) return;
   int slot = (int)(intptr_t)lv_event_get_user_data(e);
-  if (slot >= 0 && slot < 5) {
+  if (slot >= 0 && slot < 4) {
     int idx = renderedRowIdx[slot];
     if (idx >= 0 && idx < browseCount) {
       menuIndex = idx;
@@ -885,6 +922,11 @@ void handleMenuActionsInLoop() {
     else if (itemCmd == "usb_msc") {
       enableUsbMassStorage();
     }
+    else if (itemCmd == "sleep_screen") {
+      activeScreen = SCREEN_PLAYER;
+      menuDirty = true;
+      sleepScreenNow();
+    }
     else if (itemCmd == "boot_flash") {
       enterRomBootloader();
     }
@@ -1094,25 +1136,38 @@ static void ui_refresh_timer_cb(lv_timer_t* timer) {
       if (lbl_menu_header) {
         lv_label_set_text(lbl_menu_header, (browseDepth > 0) ? LV_SYMBOL_LEFT " BACK" : LV_SYMBOL_CLOSE " CLOSE");
       }
-      int topIdx = (menuIndex >= 5) ? (menuIndex - 4) : 0;
-      for (int r = 0; r < 5; r++) {
-        int idx = topIdx + r;
-        if (idx < browseCount) {
+
+      if (arc_menu_scroll) {
+        int pct = (browseCount > 1) ? ((menuIndex * 100) / (browseCount - 1)) : 100;
+        lv_arc_set_value(arc_menu_scroll, pct);
+      }
+      if (lbl_menu_count) {
+        if (browseCount > 0) {
+          lv_label_set_text_fmt(lbl_menu_count, "%d / %d", menuIndex + 1, browseCount);
+        } else {
+          lv_label_set_text(lbl_menu_count, "");
+        }
+      }
+
+      // Always place menuIndex in center slot r=1; r=0 shows 1 above, r=2,3 show 2 below
+      for (int r = 0; r < 4; r++) {
+        int idx = menuIndex + (r - 1);
+        if (idx >= 0 && idx < browseCount) {
           renderedRowIdx[r] = idx;
           lv_obj_clear_flag(menu_row_btns[r], LV_OBJ_FLAG_HIDDEN);
           lv_label_set_text(menu_row_lbls[r], browseItems[idx].label);
-          bool sel = (idx == menuIndex);
-          lv_obj_set_style_bg_color(menu_row_btns[r], lv_color_hex(sel ? 0x093A5D : 0x131E30), 0);
-          lv_obj_set_style_border_color(menu_row_btns[r], lv_color_hex(sel ? 0x00D4FF : 0x263852), 0);
         } else {
           renderedRowIdx[r] = -1;
           lv_obj_add_flag(menu_row_btns[r], LV_OBJ_FLAG_HIDDEN);
         }
       }
+
+
     } else {
       lv_obj_add_flag(menu_panel, LV_OBJ_FLAG_HIDDEN);
     }
   }
+
   if (!uiNeedsSync) return;
   uiNeedsSync = false;
 
@@ -1168,13 +1223,14 @@ void setMyMusicSubmenu() {
 }
 
 void setSettingsSubmenu() {
-  browseCount = 6;
-  setBrowseEntry(0, "Brightness: " + String(lcdBrightnessPct) + "%", "", "set_bright",  false, false);
-  setBrowseEntry(1, "Cover Dim: "  + String(coverDimPct)      + "%", "", "set_dim",     false, false);
+  browseCount = 7;
+  setBrowseEntry(0, "Brightness: " + String(lcdBrightnessPct) + "%", "", "set_bright",   false, false);
+  setBrowseEntry(1, "Cover Dim: "  + String(coverDimPct)      + "%", "", "set_dim",      false, false);
   setBrowseEntry(2, sdShareViaLyrion ? "SD Play: Lyrion Net" : "SD Play: Local DAC", "", "set_sd_mode", false, false);
-  setBrowseEntry(3, LV_SYMBOL_PLUS  "  Save to Favorites.m3u",         "", "sd_fav_add",  false, false);
-  setBrowseEntry(4, LV_SYMBOL_USB   "  USB Drive Mode",              "", "usb_msc",     false, false);
-  setBrowseEntry(5, LV_SYMBOL_REFRESH "  Bootloader (Flash)",        "", "boot_flash",  false, false);
+  setBrowseEntry(3, LV_SYMBOL_EYE_CLOSE "  Sleep Screen",            "", "sleep_screen", false, false);
+  setBrowseEntry(4, LV_SYMBOL_PLUS  "  Save to Favorites.m3u",         "", "sd_fav_add",   false, false);
+  setBrowseEntry(5, LV_SYMBOL_USB   "  USB Drive Mode",              "", "usb_msc",      false, false);
+  setBrowseEntry(6, LV_SYMBOL_REFRESH "  Bootloader (Flash)",        "", "boot_flash",   false, false);
   menuIndex = 0;
   menuDirty = true;
 }
@@ -1656,9 +1712,84 @@ void fetchLmsBrowseList(const String& cmd, const String& itemId) {
   parseLmsBrowseResponse(resp, cmd);
 }
 
+static void on_screen_clicked(lv_event_t* e) {
+  if (screenAsleep) {
+    wakeScreenNow();
+  }
+}
+
+static void on_screen_gesture(lv_event_t* e) {
+  if (activeScreen != SCREEN_PLAYER || usbMscActive) return;
+  if (screenAsleep) {
+    wakeScreenNow();
+    return;
+  }
+  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_get_act());
+  if (dir == LV_DIR_LEFT) {
+    on_btn_next_clicked(NULL);
+  } else if (dir == LV_DIR_RIGHT) {
+    on_btn_prev_clicked(NULL);
+  } else if (dir == LV_DIR_BOTTOM) {
+    pendingOpenMenu = true;
+  }
+  // LV_DIR_TOP (swipe up) intentionally does nothing on the home screen
+}
+
+static void on_menu_touch_scroll(lv_event_t* e) {
+  if (activeScreen != SCREEN_MENU || browseCount <= 0) return;
+  lv_event_code_t code = lv_event_get_code(e);
+  static lv_coord_t lastDragY = 0;
+  static bool       isTouching = false;
+
+  if (code == LV_EVENT_PRESSED) {
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+    lastDragY      = p.y;
+    isTouching     = true;
+    menuDragActive = false;
+  } else if (code == LV_EVENT_PRESSING && isTouching) {
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+    lv_coord_t dy = p.y - lastDragY;
+    if (abs(dy) >= 12) {
+      menuDragActive = true; // Suppress LV_EVENT_CLICKED when finger lifts!
+    }
+    // Step 1 menu item for every 34 pixels of vertical finger movement
+    while (dy <= -34) {
+      menuIndex = (menuIndex + 1) % browseCount;
+      menuDirty = true;
+      lastDragY -= 34;
+      dy += 34;
+    }
+    while (dy >= 34) {
+      menuIndex = (menuIndex - 1 + browseCount) % browseCount;
+      menuDirty = true;
+      lastDragY += 34;
+      dy -= 34;
+    }
+  } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+    isTouching = false;
+  }
+}
+
+
+static void on_screen_long_press(lv_event_t* e) {
+  if (activeScreen != SCREEN_PLAYER || usbMscActive || screenAsleep) return;
+  sleepScreenNow();
+}
+
+static void on_wake_overlay_clicked(lv_event_t* e) {
+  wakeScreenNow();
+}
+
 void buildRoundSqueezeboxUI() {
   lv_obj_t* scr = lv_scr_act();
   lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B1320), 0);
+  lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(scr, on_screen_clicked, LV_EVENT_CLICKED, NULL);
+  lv_obj_add_event_cb(scr, on_screen_gesture, LV_EVENT_GESTURE, NULL);
+  lv_obj_add_event_cb(scr, on_screen_long_press, LV_EVENT_LONG_PRESSED, NULL);
 
   // Allocate 360x360 RGB565 buffer in OPI PSRAM
   if (!coverJpgBuf) coverJpgBuf = (uint8_t*)ps_malloc(262144);
@@ -1780,42 +1911,99 @@ void buildRoundSqueezeboxUI() {
   lv_obj_center(lbl_menu_btn);
   lv_obj_align(lbl_server, LV_ALIGN_TOP_MID, 0, 74);
 
-  // Full-Screen Round Menu & Browser Overlay (Initially Hidden)
+  // Full-Screen Round Wheel Menu Overlay (Initially Hidden)
   menu_panel = lv_obj_create(scr);
   lv_obj_set_size(menu_panel, 360, 360);
   lv_obj_center(menu_panel);
   lv_obj_set_style_radius(menu_panel, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_bg_color(menu_panel, lv_color_hex(0x0B1320), 0);
-  lv_obj_set_style_border_width(menu_panel, 2, 0);
-  lv_obj_set_style_border_color(menu_panel, lv_color_hex(0x00D4FF), 0);
+  lv_obj_set_style_bg_opa(menu_panel, LV_OPA_90, 0);
+  lv_obj_set_style_border_width(menu_panel, 0, 0);
   lv_obj_clear_flag(menu_panel, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(menu_panel, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_event_cb(menu_panel, on_menu_touch_scroll, LV_EVENT_ALL, NULL);
+  
+  // Outer Circular Scroll-Position Arc (Matches home screen volume arc geometry)
+  arc_menu_scroll = lv_arc_create(menu_panel);
+  lv_obj_clear_flag(arc_menu_scroll, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(arc_menu_scroll, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_size(arc_menu_scroll, 344, 344);
+  lv_obj_center(arc_menu_scroll);
+  lv_arc_set_rotation(arc_menu_scroll, 135);
+  lv_arc_set_bg_angles(arc_menu_scroll, 0, 270);
+  lv_arc_set_range(arc_menu_scroll, 0, 100);
+  lv_arc_set_value(arc_menu_scroll, 0);
+  lv_obj_remove_style(arc_menu_scroll, NULL, LV_PART_KNOB);
+  lv_obj_clear_flag(arc_menu_scroll, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(arc_menu_scroll, 6, LV_PART_MAIN);
+  lv_obj_set_style_arc_color(arc_menu_scroll, lv_color_hex(0x162235), LV_PART_MAIN);
+  lv_obj_set_style_arc_width(arc_menu_scroll, 6, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(arc_menu_scroll, lv_color_hex(0x00D4FF), LV_PART_INDICATOR);
 
-  // Top Back / Close Button
+  // Larger, Thumb-Friendly Top Back / Close Pill Button
   lv_obj_t* btn_back = lv_btn_create(menu_panel);
-  lv_obj_set_size(btn_back, 110, 32);
-  lv_obj_set_style_radius(btn_back, 16, 0);
+  lv_obj_set_size(btn_back, 136, 42);
+  lv_obj_set_style_radius(btn_back, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_bg_color(btn_back, lv_color_hex(0x162235), 0);
-  lv_obj_align(btn_back, LV_ALIGN_TOP_MID, 0, 14);
+  lv_obj_set_style_border_width(btn_back, 1, 0);
+  lv_obj_set_style_border_color(btn_back, lv_color_hex(0x2B4162), 0);
+  lv_obj_align(btn_back, LV_ALIGN_TOP_MID, 0, 22);
   lv_obj_add_event_cb(btn_back, on_menu_back_clicked, LV_EVENT_CLICKED, NULL);
   lbl_menu_header = lv_label_create(btn_back);
   lv_label_set_text(lbl_menu_header, LV_SYMBOL_CLOSE " CLOSE");
   lv_obj_center(lbl_menu_header);
 
-  // 5 Scrollable Rows (Knob scrolls, Touch selects)
-  for (int r = 0; r < 5; r++) {
+  // 4 Rotary-Wheel Slots: r=0 (above), r=1 (LARGE CENTER SELECTION), r=2,3 (below)
+  // Top slot removed so there is generous touch separation below BACK/CLOSE!
+  const int slotY[4] = { -58,   0,  58, 102 };
+  const int slotW[4] = { 244, 296, 244, 196 };
+  const int slotH[4] = {  36,  58,  36,  32 };
+
+  for (int r = 0; r < 4; r++) {
+    bool isCenter = (r == 1);
     menu_row_btns[r] = lv_btn_create(menu_panel);
-    lv_obj_set_size(menu_row_btns[r], 266, 38);
-    lv_obj_set_style_radius(menu_row_btns[r], 10, 0);
-    lv_obj_set_style_border_width(menu_row_btns[r], 1, 0);
-    lv_obj_align(menu_row_btns[r], LV_ALIGN_TOP_MID, 0, 56 + (r * 44));
+    lv_obj_set_size(menu_row_btns[r], slotW[r], slotH[r]);
+    lv_obj_set_style_radius(menu_row_btns[r], LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(menu_row_btns[r], 0, 0);
+    lv_obj_align(menu_row_btns[r], LV_ALIGN_CENTER, 0, slotY[r]);
+    lv_obj_add_flag(menu_row_btns[r], LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(menu_row_btns[r], on_menu_touch_scroll, LV_EVENT_ALL, NULL);
+    lv_obj_add_event_cb(menu_row_btns[r], on_menu_row_clicked, LV_EVENT_CLICKED, (void*)(intptr_t)r);
+
+
+
+    if (isCenter) {
+      lv_obj_set_style_bg_color(menu_row_btns[r], lv_color_hex(0x162840), 0);
+      lv_obj_set_style_bg_opa(menu_row_btns[r], LV_OPA_40, 0);
+      lv_obj_set_style_border_width(menu_row_btns[r], 0, 0);
+    } else {
+      lv_obj_set_style_bg_opa(menu_row_btns[r], LV_OPA_TRANSP, 0);
+      lv_obj_set_style_border_width(menu_row_btns[r], 0, 0);
+    }
+
+    lv_obj_align(menu_row_btns[r], LV_ALIGN_CENTER, 0, slotY[r]);
     lv_obj_add_event_cb(menu_row_btns[r], on_menu_row_clicked, LV_EVENT_CLICKED, (void*)(intptr_t)r);
 
     menu_row_lbls[r] = lv_label_create(menu_row_btns[r]);
-    lv_obj_set_width(menu_row_lbls[r], 246);
-    lv_label_set_long_mode(menu_row_lbls[r], LV_LABEL_LONG_DOT);
-    lv_obj_align(menu_row_lbls[r], LV_ALIGN_LEFT_MID, 6, 0);
+    lv_obj_set_width(menu_row_lbls[r], slotW[r] - (isCenter ? 28 : 12));
+    lv_obj_set_style_text_align(menu_row_lbls[r], LV_TEXT_ALIGN_CENTER, 0);
+    if (isCenter) {
+      lv_obj_set_style_text_color(menu_row_lbls[r], lv_color_hex(0xFFFFFF), 0);
+      lv_label_set_long_mode(menu_row_lbls[r], LV_LABEL_LONG_SCROLL_CIRCULAR);
+    } else {
+      bool isOuterBottom = (r == 3);
+      lv_obj_set_style_text_color(menu_row_lbls[r], lv_color_hex(isOuterBottom ? 0x5A6E87 : 0x9FB2C9), 0);
+      lv_label_set_long_mode(menu_row_lbls[r], LV_LABEL_LONG_DOT);
+    }
+    lv_obj_center(menu_row_lbls[r]);
   }
+
+
+  // Bottom Index Counter (e.g. "12 / 400")
+  lbl_menu_count = lv_label_create(menu_panel);
+  lv_obj_set_style_text_color(lbl_menu_count, lv_color_hex(0x5BC0EB), 0);
+  lv_label_set_text(lbl_menu_count, "");
+  lv_obj_align(lbl_menu_count, LV_ALIGN_BOTTOM_MID, 0, -22);
 
   // Register 100ms UI sync timer inside LVGL task
   lv_timer_create(ui_refresh_timer_cb, 100, NULL);
@@ -2551,6 +2739,10 @@ void setup() {
 }
 
 void loop() {
+  if (pendingWakeScreen) {
+    pendingWakeScreen = false;
+    wakeScreenNow();
+  }
   if (pendingUsbToggle) {
     pendingUsbToggle = false;
     if (usbMscActive) disableUsbMassStorage();
