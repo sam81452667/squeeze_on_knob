@@ -47,6 +47,7 @@
 #include "soc/rtc_cntl_reg.h"
 #include "esp_system.h"
 #include <WebServer.h>
+#include <Preferences.h>
 
 USBMSC msc;
 volatile bool usbMscActive      = false;
@@ -204,17 +205,87 @@ volatile bool screenAsleep     = false;
 volatile bool pendingWakeScreen = false;
 static lv_obj_t* wake_overlay   = nullptr;
 unsigned long sleepEnteredMs    = 0;
+unsigned long lockPeekUntilMs   = 0;
+unsigned long sleepTimerEndMs   = 0;   // 0 = disabled
+int           sleepTimerOrigVol = -1;  // Stores volume before 10s fade-out
+uint16_t               screenAutoSleepSec = 60; // 0 = Off, or 60 / 300 / 600 seconds (1m / 5m / 10m)
+volatile unsigned long lastKnobActivityMs = 0;
+
+String formatAutoSleepLabel() {
+  if (screenAutoSleepSec == 0) return "Auto Screen Sleep: Off";
+  return "Auto Screen Sleep: " + String(screenAutoSleepSec / 60) + "m";
+}
+
+Preferences prefs;
+
+void saveSettingsToNvs() {
+  if (!prefs.begin("knob_cfg", false)) return;
+  prefs.putUChar("bright", lcdBrightnessPct);
+  prefs.putUChar("dim", coverDimPct);
+  prefs.putBool("sd_net", sdShareViaLyrion);
+  prefs.putUShort("autosleep", screenAutoSleepSec);
+  prefs.putString("target_id", String(activeTargetId));
+  prefs.putString("target_name", String(activeTargetName));
+  prefs.end();
+  Serial.println("[NVS] Settings saved");
+}
+
+void loadSettingsFromNvs() {
+  if (!prefs.begin("knob_cfg", true)) return;
+  lcdBrightnessPct   = prefs.getUChar("bright", 100);
+  coverDimPct        = prefs.getUChar("dim", 45);
+  sdShareViaLyrion   = prefs.getBool("sd_net", false);
+  screenAutoSleepSec = prefs.getUShort("autosleep", 60);
+
+  String savedId   = prefs.getString("target_id", "");
+  String savedName = prefs.getString("target_name", "");
+  snprintf(activeTargetId, sizeof(activeTargetId), "%s", savedId.c_str());
+  snprintf(activeTargetName, sizeof(activeTargetName), "%s", savedName.c_str());
+  prefs.end();
+
+  Serial.printf("[NVS] Loaded -> bright=%u%%, dim=%u%%, sd_net=%d, autosleep=%us, target='%s'\n",
+                lcdBrightnessPct, coverDimPct, sdShareViaLyrion ? 1 : 0,
+                screenAutoSleepSec, activeTargetName);
+}
+
+String formatSleepTimerLabel() {
+  if (sleepTimerEndMs == 0) return "Sleep Timer: Off";
+  long remMs = (long)(sleepTimerEndMs - millis());
+  if (remMs <= 0) return "Sleep Timer: 0m";
+  int remMin = (int)((remMs + 59999L) / 60000L);
+  return "Sleep Timer: " + String(remMin) + "m";
+}
+
+static lv_obj_t* lock_panel     = nullptr;
+static lv_obj_t* track_unlock   = nullptr;
+static lv_obj_t* pill_unlock    = nullptr;
+static lv_obj_t* lbl_lock_hint  = nullptr;
+
 
 void sleepScreenNow() {
-  screenAsleep = true;
-  sleepEnteredMs = millis();
+  screenAsleep    = true;
+  sleepEnteredMs  = millis();
+  lockPeekUntilMs = 0;
+  if (pill_unlock) lv_obj_set_x(pill_unlock, 4);
+  if (lbl_lock_hint) lv_obj_set_style_text_opa(lbl_lock_hint, LV_OPA_COVER, 0);
+  if (lock_panel) lv_obj_clear_flag(lock_panel, LV_OBJ_FLAG_HIDDEN);
   setUpdutySubdivide(0);
+}
+
+void peekLockScreen() {
+  if (!screenAsleep) return;
+  if (millis() - sleepEnteredMs < 500) return;
+  lockPeekUntilMs = millis() + 3500;
+  uint8_t peekPwm = max((uint8_t)35, (uint8_t)((lcdBrightnessPct * 255) / 400));
+  setUpdutySubdivide(peekPwm);
 }
 
 void wakeScreenNow() {
   if (!screenAsleep) return;
-  if (millis() - sleepEnteredMs < 500) return; // Ignore finger-release right after long-press/swipe
-  screenAsleep = false;
+  screenAsleep    = false;
+  lockPeekUntilMs = 0;
+  lv_disp_trig_activity(NULL);
+  if (lock_panel) lv_obj_add_flag(lock_panel, LV_OBJ_FLAG_HIDDEN);
   uint8_t pwm = (uint8_t)((lcdBrightnessPct * 255) / 100);
   if (pwm == 0) pwm = 64;
   setUpdutySubdivide(pwm);
@@ -275,15 +346,31 @@ static int jpgOutputCb(JDEC* jd, void* bitmap, JRECT* rect) {
 // --- Rotary Encoder Callbacks (Waveshare bidi_switch_knob) ---
 static knob_handle_t s_knob = nullptr;
 
+volatile float menuVelocity = 0.0f; // Positive = scroll forward, Negative = scroll backward
+
 static void on_knob_left(void* arg, void* data) {
+  lastKnobActivityMs = millis();
   if (screenAsleep) {
     pendingWakeScreen = true;
     return;
   }
   if (activeScreen == SCREEN_MENU) {
     if (browseCount > 0) {
+      static unsigned long lastLeftMs = 0;
+      unsigned long now = millis();
+      unsigned long dt = now - lastLeftMs;
+      lastLeftMs = now;
+
       menuIndex = (menuIndex - 1 + browseCount) % browseCount;
       menuDirty = true;
+
+      // Fast spin (< 85 ms between clicks) builds smooth coasting momentum
+      if (dt > 0 && dt < 85 && browseCount > 6) {
+        float boost = (85.0f - (float)dt) / 28.0f; // up to ~3 items/frame
+        menuVelocity = max(menuVelocity - boost, -4.5f);
+      } else {
+        menuVelocity = 0.0f;
+      }
     }
     return;
   }
@@ -295,14 +382,28 @@ static void on_knob_left(void* arg, void* data) {
 }
 
 static void on_knob_right(void* arg, void* data) {
+  lastKnobActivityMs = millis();
   if (screenAsleep) {
     pendingWakeScreen = true;
     return;
   }
   if (activeScreen == SCREEN_MENU) {
     if (browseCount > 0) {
+      static unsigned long lastRightMs = 0;
+      unsigned long now = millis();
+      unsigned long dt = now - lastRightMs;
+      lastRightMs = now;
+
       menuIndex = (menuIndex + 1) % browseCount;
       menuDirty = true;
+
+      // Fast spin (< 85 ms between clicks) builds smooth coasting momentum
+      if (dt > 0 && dt < 85 && browseCount > 6) {
+        float boost = (85.0f - (float)dt) / 28.0f;
+        menuVelocity = min(menuVelocity + boost, 4.5f);
+      } else {
+        menuVelocity = 0.0f;
+      }
     }
     return;
   }
@@ -592,7 +693,6 @@ void handleSlimServerFrame() {
 
 // --- Touch Button Handlers (Execute Inside LVGL Task) ---
 static void on_btn_play_clicked(lv_event_t* e) {
-  if (screenAsleep) { wakeScreenNow(); return; }
   if (usbMscActive) {
     pendingUsbToggle = true;
     return;
@@ -827,6 +927,7 @@ void fetchLmsPlayersList() {
 void handleMenuActionsInLoop() {
   if (pendingOpenMenu) {
     pendingOpenMenu = false;
+    menuVelocity = 0.0f;
     setRootMenu();
     activeScreen = SCREEN_MENU;
     menuDirty = true;
@@ -834,6 +935,7 @@ void handleMenuActionsInLoop() {
 
   if (pendingMenuBack) {
     pendingMenuBack = false;
+    menuVelocity = 0.0f;
     if (browseDepth <= 0) {
       activeScreen = SCREEN_PLAYER;
       menuDirty = true;
@@ -842,6 +944,7 @@ void handleMenuActionsInLoop() {
       BrowseLevel prev = browseStack[browseDepth];
       if (prev.cmd == "root") setRootMenu();
       else if (prev.cmd == "root_mymusic") setMyMusicSubmenu();
+      else if (prev.cmd == "root_settings") setSettingsSubmenu();
       else if (prev.cmd == "sd_dir") loadSdDirectory(prev.parentId);
       else fetchLmsBrowseList(prev.cmd, prev.parentId);
 
@@ -855,6 +958,7 @@ void handleMenuActionsInLoop() {
   if (pendingMenuExec >= 0) {
     int idx = pendingMenuExec;
     pendingMenuExec = -1;
+    menuVelocity = 0.0f;
     if (idx >= browseCount) return;
 
     String itemLabel    = browseItems[idx].label;
@@ -870,6 +974,12 @@ void handleMenuActionsInLoop() {
       if (browseDepth < 5) browseStack[browseDepth++] = { "Menu", "root", "", idx };
       setSettingsSubmenu();
     }
+    else if (itemCmd == "root_screen") {
+      if (browseDepth < 6) {
+        browseStack[browseDepth++] = { "Screen", "root_settings", "", idx };
+      }
+      setScreenSubmenu();
+    } 
     else if (itemCmd == "root_players") {
       if (browseDepth < 5) browseStack[browseDepth++] = { "Menu", "root", "", idx };
       fetchLmsPlayersList();
@@ -897,6 +1007,7 @@ void handleMenuActionsInLoop() {
       lastCoverKey  = "";
       lastCoverTryMs = 0;
       lastMetaMs    = 0; // Force immediate fetchLyrionNowPlaying() on next loop tick!
+      saveSettingsToNvs();
       activeScreen  = SCREEN_PLAYER;
       menuDirty     = true;
       uiNeedsSync   = true;
@@ -905,19 +1016,38 @@ void handleMenuActionsInLoop() {
       lcdBrightnessPct += 25;
       if (lcdBrightnessPct > 100) lcdBrightnessPct = 25;
       uint8_t pwm = (uint8_t)((lcdBrightnessPct * 255) / 100);
-      setUpdutySubdivide(pwm);
-      setSettingsSubmenu();
+      saveSettingsToNvs();
+      setScreenSubmenu();
+      menuIndex = 0;
+      menuDirty = true;
     }
     else if (itemCmd == "set_dim") {
       coverDimPct += 20;
       if (coverDimPct > 85) coverDimPct = 25;
       lastCoverKey = "";
       lastMetaMs = 0;
-      setSettingsSubmenu();
+      lastCoverTryMs = 0;
+      saveSettingsToNvs();
+      setScreenSubmenu();
+      menuIndex = 1;
+      menuDirty = true;
+    }
+    else if (itemCmd == "set_auto_sleep") {
+      if (screenAutoSleepSec == 0)        screenAutoSleepSec = 60;
+      else if (screenAutoSleepSec == 60)  screenAutoSleepSec = 300;
+      else if (screenAutoSleepSec == 300) screenAutoSleepSec = 600;
+      else                                screenAutoSleepSec = 0;
+      saveSettingsToNvs();
+      setScreenSubmenu();
+      menuIndex = 2;
+      menuDirty = true;
     }
     else if (itemCmd == "set_sd_mode") {
       sdShareViaLyrion = !sdShareViaLyrion;
+      saveSettingsToNvs();
       setSettingsSubmenu();
+      menuIndex = 1;
+      menuDirty = true;
     }
     else if (itemCmd == "usb_msc") {
       enableUsbMassStorage();
@@ -926,6 +1056,31 @@ void handleMenuActionsInLoop() {
       activeScreen = SCREEN_PLAYER;
       menuDirty = true;
       sleepScreenNow();
+    }
+    else if (itemCmd == "set_sleep_timer") {
+      if (sleepTimerEndMs == 0) {
+        sleepTimerEndMs = millis() + 15UL * 60000UL;
+      } else {
+        long remMin = (long)((sleepTimerEndMs - millis() + 30000L) / 60000L);
+        if (remMin < 20)      sleepTimerEndMs = millis() + 30UL * 60000UL;
+        else if (remMin < 35) sleepTimerEndMs = millis() + 45UL * 60000UL;
+        else if (remMin < 50) sleepTimerEndMs = millis() + 60UL * 60000UL;
+        else                  sleepTimerEndMs = 0;
+      }
+      sleepTimerOrigVol = -1;
+      uiNeedsSync = true;
+      setSettingsSubmenu();
+      menuIndex = 2; // Keep Sleep Timer centered at row 2 in the 5-item Settings menu!
+      menuDirty = true;
+    }
+    else if (itemCmd == "set_auto_sleep") {
+     if (screenAutoSleepSec == 0)       screenAutoSleepSec = 60;
+     else if (screenAutoSleepSec == 60) screenAutoSleepSec = 300;
+     else if (screenAutoSleepSec == 300) screenAutoSleepSec = 600;
+     else                               screenAutoSleepSec = 0;
+     setSettingsSubmenu();
+     menuIndex = 4; // Keep Auto-Sleep centered in wheel as you tap through presets!
+     menuDirty = true;
     }
     else if (itemCmd == "boot_flash") {
       enterRomBootloader();
@@ -1121,14 +1276,30 @@ void handleMenuActionsInLoop() {
   }
 }
 
-
-
 // --- Periodic LVGL UI Sync Timer (Runs Safely Inside Waveshare LVGL Task) ---
 static void ui_refresh_timer_cb(lv_timer_t* timer) {
+  // Smooth inertial coasting for fast knob spins & touch flicks
+  if (activeScreen == SCREEN_MENU && browseCount > 1 && fabsf(menuVelocity) > 0.08f) {
+    static float stepAccum = 0.0f;
+    stepAccum += menuVelocity;
+    int wholeSteps = (int)stepAccum;
+    if (wholeSteps != 0) {
+      stepAccum -= (float)wholeSteps;
+      menuIndex = ((menuIndex + wholeSteps) % browseCount + browseCount) % browseCount;
+      menuDirty = true;
+    }
+    menuVelocity *= 0.84f;
+    if (fabsf(menuVelocity) <= 0.08f) {
+      menuVelocity = 0.0f;
+      stepAccum = 0.0f;
+    }
+  }
+
   if (coverNeedsRedraw && img_cover) {
     coverNeedsRedraw = false;
     lv_obj_invalidate(img_cover);
   }
+
   if (menuDirty && menu_panel) {
     menuDirty = false;
     if (activeScreen == SCREEN_MENU) {
@@ -1149,7 +1320,6 @@ static void ui_refresh_timer_cb(lv_timer_t* timer) {
         }
       }
 
-      // Always place menuIndex in center slot r=1; r=0 shows 1 above, r=2,3 show 2 below
       for (int r = 0; r < 4; r++) {
         int idx = menuIndex + (r - 1);
         if (idx >= 0 && idx < browseCount) {
@@ -1161,10 +1331,17 @@ static void ui_refresh_timer_cb(lv_timer_t* timer) {
           lv_obj_add_flag(menu_row_btns[r], LV_OBJ_FLAG_HIDDEN);
         }
       }
-
-
     } else {
       lv_obj_add_flag(menu_panel, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+
+  if (!screenAsleep && !usbMscActive && screenAutoSleepSec > 0) {
+    uint32_t touchIdle = lv_disp_get_inactive_time(NULL);
+    uint32_t knobIdle  = (uint32_t)(millis() - lastKnobActivityMs);
+    uint32_t idleMs    = min(touchIdle, knobIdle);
+    if (idleMs >= (uint32_t)screenAutoSleepSec * 1000UL) {
+      sleepScreenNow();
     }
   }
 
@@ -1174,12 +1351,15 @@ static void ui_refresh_timer_cb(lv_timer_t* timer) {
   if (arc_vol) lv_arc_set_value(arc_vol, curVolume);
   if (lbl_vol) lv_label_set_text_fmt(lbl_vol, "VOL %d%%", curVolume);
   if (lbl_server) {
-    if (activeTargetName[0] != '\0') {
-      String hdr = String(LV_SYMBOL_AUDIO " ") + String(activeTargetName);
-      lv_label_set_text(lbl_server, hdr.c_str());
-    } else {
-      lv_label_set_text(lbl_server, lmsName);
+    String hdr = (activeTargetName[0] != '\0')
+                   ? (String(LV_SYMBOL_AUDIO " ") + String(activeTargetName))
+                   : String(lmsName);
+    if (sleepTimerEndMs != 0) {
+      long remMs = (long)(sleepTimerEndMs - millis());
+      int remMin = max(1, (int)((remMs + 59999L) / 60000L));
+      hdr += " • " + String(remMin) + "m";
     }
+    lv_label_set_text(lbl_server, hdr.c_str());
   }
   if (lbl_title) lv_label_set_text(lbl_title, trackTitle.c_str());
   if (lbl_artist) lv_label_set_text(lbl_artist, trackArtist.c_str());
@@ -1199,14 +1379,15 @@ void setBrowseEntry(int idx, const String& lbl, const String& id, const String& 
 
 void setRootMenu() {
   browseDepth = 0;
-  browseCount = 6;
-  setBrowseEntry(0, LV_SYMBOL_DIRECTORY "  My Music",  "", "root_mymusic",  true,  false);
-  setBrowseEntry(1, LV_SYMBOL_WIFI      "  Radio",     "", "root_radio",    true,  false);
-  setBrowseEntry(2, LV_SYMBOL_CHARGE    "  Favorites", "", "favorites",     true,  false);
-  setBrowseEntry(3, LV_SYMBOL_VOLUME_MAX"  Players",   "", "root_players",  true,  false);
-  setBrowseEntry(4, LV_SYMBOL_SETTINGS  "  Settings",  "", "root_settings", true,  false);
-  setBrowseEntry(5, LV_SYMBOL_POWER     "  Turn Off",  "", "power_off",     false, false);
-  menuIndex = 0;
+  browseCount = 7;
+  setBrowseEntry(0, LV_SYMBOL_PLUS      "  Save to Favorites.m3u", "", "sd_fav_add",    false, false);
+  setBrowseEntry(1, LV_SYMBOL_AUDIO     "  My Music",              "", "root_mymusic",  true,  false);
+  setBrowseEntry(2, LV_SYMBOL_VOLUME_MAX"  Players",               "", "root_players",  true,  false);
+  setBrowseEntry(3, LV_SYMBOL_WIFI      "  Radio",                 "", "root_radio",    true,  false);
+  setBrowseEntry(4, LV_SYMBOL_DIRECTORY "  Favorites",             "", "favorites",     true,  false);
+  setBrowseEntry(5, LV_SYMBOL_SETTINGS  "  Settings",              "", "root_settings", true,  false);
+  setBrowseEntry(6, LV_SYMBOL_POWER     "  Turn Off",              "", "power_off",     false, false);
+  menuIndex = 1; // Opens centered on "My Music", with "+ Save to Favorites.m3u" 1 click up and "Players" 1 click down
   menuDirty = true;
 }
 
@@ -1223,18 +1404,25 @@ void setMyMusicSubmenu() {
 }
 
 void setSettingsSubmenu() {
-  browseCount = 7;
-  setBrowseEntry(0, "Brightness: " + String(lcdBrightnessPct) + "%", "", "set_bright",   false, false);
-  setBrowseEntry(1, "Cover Dim: "  + String(coverDimPct)      + "%", "", "set_dim",      false, false);
-  setBrowseEntry(2, sdShareViaLyrion ? "SD Play: Lyrion Net" : "SD Play: Local DAC", "", "set_sd_mode", false, false);
-  setBrowseEntry(3, LV_SYMBOL_EYE_CLOSE "  Sleep Screen",            "", "sleep_screen", false, false);
-  setBrowseEntry(4, LV_SYMBOL_PLUS  "  Save to Favorites.m3u",         "", "sd_fav_add",   false, false);
-  setBrowseEntry(5, LV_SYMBOL_USB   "  USB Drive Mode",              "", "usb_msc",      false, false);
-  setBrowseEntry(6, LV_SYMBOL_REFRESH "  Bootloader (Flash)",        "", "boot_flash",   false, false);
+  browseCount = 5;
+  setBrowseEntry(0, LV_SYMBOL_IMAGE    "  Screen",                   "", "root_screen",     true,  false);
+  setBrowseEntry(1, sdShareViaLyrion ? "SD Play: Lyrion Net" : "SD Play: Local DAC", "", "set_sd_mode", false, false);
+  setBrowseEntry(2, LV_SYMBOL_BELL     "  " + formatSleepTimerLabel(), "", "set_sleep_timer", false, false);
+  setBrowseEntry(3, LV_SYMBOL_USB      "  USB Drive Mode",           "", "usb_msc",         false, false);
+  setBrowseEntry(4, LV_SYMBOL_REFRESH  "  Bootloader (Flash)",       "", "boot_flash",      false, false);
   menuIndex = 0;
   menuDirty = true;
 }
 
+void setScreenSubmenu() {
+  browseCount = 4;
+  setBrowseEntry(0, "Brightness: " + String(lcdBrightnessPct) + "%", "", "set_bright",     false, false);
+  setBrowseEntry(1, "Cover Dim: "  + String(coverDimPct)      + "%", "", "set_dim",        false, false);
+  setBrowseEntry(2, formatAutoSleepLabel(),                          "", "set_auto_sleep", false, false);
+  setBrowseEntry(3, LV_SYMBOL_EYE_CLOSE "  Sleep Screen",            "", "sleep_screen",   false, false);
+  menuIndex = 0;
+  menuDirty = true;
+}
 
 bool isSupportedAudioFile(const String& name) {
   String lower = name;
@@ -1713,17 +1901,11 @@ void fetchLmsBrowseList(const String& cmd, const String& itemId) {
 }
 
 static void on_screen_clicked(lv_event_t* e) {
-  if (screenAsleep) {
-    wakeScreenNow();
-  }
+  if (screenAsleep) return;
 }
 
 static void on_screen_gesture(lv_event_t* e) {
-  if (activeScreen != SCREEN_PLAYER || usbMscActive) return;
-  if (screenAsleep) {
-    wakeScreenNow();
-    return;
-  }
+  if (screenAsleep || activeScreen != SCREEN_PLAYER || usbMscActive) return;
   lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_get_act());
   if (dir == LV_DIR_LEFT) {
     on_btn_next_clicked(NULL);
@@ -1738,37 +1920,59 @@ static void on_screen_gesture(lv_event_t* e) {
 static void on_menu_touch_scroll(lv_event_t* e) {
   if (activeScreen != SCREEN_MENU || browseCount <= 0) return;
   lv_event_code_t code = lv_event_get_code(e);
-  static lv_coord_t lastDragY = 0;
-  static bool       isTouching = false;
+  static lv_coord_t    lastDragY    = 0;
+  static unsigned long lastMoveMs   = 0;
+  static float         flickVel     = 0.0f;
+  static bool          isTouching   = false;
 
   if (code == LV_EVENT_PRESSED) {
     lv_point_t p;
     lv_indev_get_point(lv_indev_get_act(), &p);
     lastDragY      = p.y;
+    lastMoveMs     = millis();
+    flickVel       = 0.0f;
+    menuVelocity   = 0.0f; // Touching stops any active spin/flick coast immediately
     isTouching     = true;
     menuDragActive = false;
   } else if (code == LV_EVENT_PRESSING && isTouching) {
     lv_point_t p;
     lv_indev_get_point(lv_indev_get_act(), &p);
+    unsigned long now = millis();
     lv_coord_t dy = p.y - lastDragY;
-    if (abs(dy) >= 12) {
-      menuDragActive = true; // Suppress LV_EVENT_CLICKED when finger lifts!
+
+    if (abs(dy) >= 10) {
+      menuDragActive = true;
     }
-    // Step 1 menu item for every 34 pixels of vertical finger movement
-    while (dy <= -34) {
+
+    int steps = 0;
+    while (dy <= -18) {
       menuIndex = (menuIndex + 1) % browseCount;
       menuDirty = true;
-      lastDragY -= 34;
-      dy += 34;
+      lastDragY -= 18;
+      dy += 18;
+      steps++;
     }
-    while (dy >= 34) {
+    while (dy >= 18) {
       menuIndex = (menuIndex - 1 + browseCount) % browseCount;
       menuDirty = true;
-      lastDragY += 34;
-      dy -= 34;
+      lastDragY += 18;
+      dy -= 18;
+      steps--;
+    }
+
+    if (steps != 0) {
+      unsigned long dt = max(1UL, now - lastMoveMs);
+      float instVel = ((float)steps * 40.0f) / (float)dt; // items per 40ms frame
+      flickVel = (flickVel * 0.4f) + (instVel * 0.6f);
+      lastMoveMs = now;
+    } else if (now - lastMoveMs > 90) {
+      flickVel = 0.0f; // Finger paused before lifting -> no flick
     }
   } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
     isTouching = false;
+    if (menuDragActive && browseCount > 6 && fabsf(flickVel) > 0.35f) {
+      menuVelocity = constrain(flickVel, -5.5f, 5.5f);
+    }
   }
 }
 
@@ -1781,6 +1985,77 @@ static void on_screen_long_press(lv_event_t* e) {
 static void on_wake_overlay_clicked(lv_event_t* e) {
   wakeScreenNow();
 }
+
+static void on_lock_peek(lv_event_t* e) {
+  if (!screenAsleep) return;
+  if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+    peekLockScreen();
+  }
+}
+
+static void on_pill_drag(lv_event_t* e) {
+  if (!screenAsleep || !pill_unlock) return;
+  lv_event_code_t code = lv_event_get_code(e);
+  static lv_coord_t touchStartX = 0;
+  static lv_coord_t touchStartY = 0;
+  static lv_coord_t pillStartX  = 4;
+  static bool       dragging    = false;
+  const lv_coord_t  minX        = 4;
+  const lv_coord_t  maxX        = 190;
+
+  if (code == LV_EVENT_PRESSED) {
+    if (millis() - sleepEnteredMs < 500) return;
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+
+    lv_area_t area;
+    lv_obj_get_coords(pill_unlock, &area);
+    if (p.x < area.x1 - 12 || p.x > area.x2 + 12 ||
+        p.y < area.y1 - 12 || p.y > area.y2 + 12) {
+      dragging = false;
+      return;
+    }
+
+    touchStartX = p.x;
+    touchStartY = p.y;
+    pillStartX  = lv_obj_get_x(pill_unlock);
+    dragging    = true;
+    peekLockScreen();
+  } else if (code == LV_EVENT_PRESSING && dragging) {
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+
+    // Cancel drag if finger drifts more than 38 px vertically off the slider track
+    if (abs(p.y - touchStartY) > 38) {
+      dragging = false;
+      lv_obj_set_x(pill_unlock, minX);
+      if (lbl_lock_hint) lv_obj_set_style_text_opa(lbl_lock_hint, LV_OPA_COVER, 0);
+      return;
+    }
+
+    lv_coord_t newX = constrain(pillStartX + (p.x - touchStartX), minX, maxX);
+    lv_obj_set_x(pill_unlock, newX);
+
+    int pct = ((newX - minX) * 100) / (maxX - minX);
+    if (lbl_lock_hint) {
+      lv_opa_t opa = (pct >= 70) ? LV_OPA_TRANSP : (lv_opa_t)(255 - (pct * 3));
+      lv_obj_set_style_text_opa(lbl_lock_hint, opa, 0);
+    }
+    lockPeekUntilMs = millis() + 3500;
+
+    if (pct >= 88) {
+      dragging = false;
+      wakeScreenNow();
+    }
+  } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+    dragging = false;
+    if (screenAsleep) {
+      lv_obj_set_x(pill_unlock, minX);
+      if (lbl_lock_hint) lv_obj_set_style_text_opa(lbl_lock_hint, LV_OPA_COVER, 0);
+    }
+  }
+}
+
 
 void buildRoundSqueezeboxUI() {
   lv_obj_t* scr = lv_scr_act();
@@ -2005,8 +2280,59 @@ void buildRoundSqueezeboxUI() {
   lv_label_set_text(lbl_menu_count, "");
   lv_obj_align(lbl_menu_count, LV_ALIGN_BOTTOM_MID, 0, -22);
 
+  // Full-Screen Lock Overlay with Draggable "Slide Pill to Unlock" Track
+  lock_panel = lv_obj_create(scr);
+  lv_obj_set_size(lock_panel, 360, 360);
+  lv_obj_center(lock_panel);
+  lv_obj_set_style_radius(lock_panel, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(lock_panel, lv_color_hex(0x060A12), 0);
+  lv_obj_set_style_bg_opa(lock_panel, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(lock_panel, 1, 0);
+  lv_obj_set_style_border_color(lock_panel, lv_color_hex(0x1E2D42), 0);
+  lv_obj_clear_flag(lock_panel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(lock_panel, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_event_cb(lock_panel, on_lock_peek, LV_EVENT_PRESSED, NULL);
+
+  lv_obj_t* lbl_lock_icon = lv_label_create(lock_panel);
+  lv_label_set_text(lbl_lock_icon, LV_SYMBOL_EYE_CLOSE);
+  lv_obj_set_style_text_color(lbl_lock_icon, lv_color_hex(0x00D4FF), 0);
+  lv_obj_align(lbl_lock_icon, LV_ALIGN_CENTER, 0, -48);
+
+  // Outer Rounded Pill Track (240 x 54 px)
+  track_unlock = lv_obj_create(lock_panel);
+  lv_obj_set_size(track_unlock, 240, 54);
+  lv_obj_align(track_unlock, LV_ALIGN_CENTER, 0, 12);
+  lv_obj_set_style_radius(track_unlock, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(track_unlock, lv_color_hex(0x111C2E), 0);
+  lv_obj_set_style_border_width(track_unlock, 1, 0);
+  lv_obj_set_style_border_color(track_unlock, lv_color_hex(0x283D5B), 0);
+  lv_obj_set_style_pad_all(track_unlock, 0, 0);
+  lv_obj_clear_flag(track_unlock, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_event_cb(track_unlock, on_lock_peek, LV_EVENT_PRESSED, NULL);
+
+  lbl_lock_hint = lv_label_create(track_unlock);
+  lv_label_set_text(lbl_lock_hint, "slide to unlock");
+  lv_obj_set_style_text_color(lbl_lock_hint, lv_color_hex(0x7B93B2), 0);
+  lv_obj_align(lbl_lock_hint, LV_ALIGN_CENTER, 18, 0);
+
+  // Draggable Cyan Pill Knob (46 x 46 px)
+  pill_unlock = lv_btn_create(track_unlock);
+  lv_obj_set_size(pill_unlock, 46, 46);
+  lv_obj_set_pos(pill_unlock, 4, 4);
+  lv_obj_set_ext_click_area(pill_unlock, 12);
+  lv_obj_set_style_radius(pill_unlock, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(pill_unlock, lv_color_hex(0x00D4FF), 0);
+  lv_obj_set_style_shadow_width(pill_unlock, 0, 0);
+  lv_obj_add_event_cb(pill_unlock, on_pill_drag, LV_EVENT_ALL, NULL);
+
+  lv_obj_t* lbl_pill_arrow = lv_label_create(pill_unlock);
+  lv_label_set_text(lbl_pill_arrow, LV_SYMBOL_RIGHT LV_SYMBOL_RIGHT);
+  lv_obj_set_style_text_color(lbl_pill_arrow, lv_color_hex(0x060A12), 0);
+  lv_obj_center(lbl_pill_arrow);
+
+
   // Register 100ms UI sync timer inside LVGL task
-  lv_timer_create(ui_refresh_timer_cb, 100, NULL);
+  lv_timer_create(ui_refresh_timer_cb, 40, NULL);
 }
 
 bool downloadAndDecodeCover(const String& coverUrl) {
@@ -2699,11 +3025,14 @@ void setup() {
     Serial.println("[SD] Mount failed or no card");
   }
 
+  loadSettingsFromNvs();
+
   // 2. Initialize Touch, SH8601 360x360 QSPI Display, Backlight & LVGL UI
   Touch_Init();
   lcd_lvgl_Init();
   lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);
   delay(80);
+  setUpdutySubdivide((uint8_t)((lcdBrightnessPct * 255) / 100));
   buildRoundSqueezeboxUI();
 
   // 3. Initialize Rotary Encoder (GPIO 8 / GPIO 7)
@@ -2741,7 +3070,52 @@ void setup() {
 void loop() {
   if (pendingWakeScreen) {
     pendingWakeScreen = false;
-    wakeScreenNow();
+    peekLockScreen(); // Knob bump shows dimmed lock prompt; requires swipe to unlock!
+  }
+  if (screenAsleep && lockPeekUntilMs != 0 && millis() > lockPeekUntilMs) {
+    lockPeekUntilMs = 0;
+    setUpdutySubdivide(0); // Return to full black sleep if user didn't swipe to unlock
+  }
+  if (sleepTimerEndMs != 0) {
+    long remMs = (long)(sleepTimerEndMs - millis());
+    if (remMs <= 0) {
+      // Timer expired: pause playback, restore original volume for next session, and sleep screen
+      sleepTimerEndMs = 0;
+      if (playingFromSd && audio.isRunning()) {
+        audio.pauseResume();
+      }
+      isPlaying = false;
+      if (lmsFound && WiFi.status() == WL_CONNECTED) {
+        sendLmsJsonRpc("[\"pause\",1]");
+      }
+      if (sleepTimerOrigVol >= 0) {
+        curVolume = sleepTimerOrigVol;
+        sleepTimerOrigVol = -1;
+        volDirty = true;
+      }
+      uiNeedsSync = true;
+      activeScreen = SCREEN_PLAYER;
+      menuDirty = true;
+      sleepScreenNow();
+    } else if (remMs <= 10000L) {
+      // Gentle 10-second linear volume fade-out before stopping
+      if (sleepTimerOrigVol < 0) {
+        sleepTimerOrigVol = curVolume;
+      }
+      int fadedVol = (int)((sleepTimerOrigVol * remMs) / 10000L);
+      if (fadedVol != curVolume) {
+        curVolume = fadedVol;
+        volDirty = true;
+        uiNeedsSync = true;
+      }
+    } else {
+      // Refresh top-pill minute countdown once every 15 seconds
+      static unsigned long lastTimerUiMs = 0;
+      if (millis() - lastTimerUiMs >= 15000) {
+        lastTimerUiMs = millis();
+        uiNeedsSync = true;
+      }
+    }
   }
   if (pendingUsbToggle) {
     pendingUsbToggle = false;
