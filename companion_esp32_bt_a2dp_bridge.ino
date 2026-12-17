@@ -1,6 +1,6 @@
 // Install board esp32 by espressif systems
 // --
-// setup as esp32-dev module (not s3 this is the other one!)
+// setup as esp32-dev module
 // Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS)
 // Port: /dev/ttyUSB0 (after flipping USB-C 180 degrees)
 // --
@@ -105,7 +105,12 @@ void on_connection_state(esp_a2d_connection_state_t state, void* ptr) {
   }
 }
 
+#define DAC_XSMT_PIN 32 // Schematic: ESP32_IO32 -> PCM5100A XSMT (HIGH = unmute, LOW = mute)
+
 void setup() {
+  pinMode(DAC_XSMT_PIN, OUTPUT);
+  digitalWrite(DAC_XSMT_PIN, HIGH); // Unmute PCM5100A 3.5mm DAC!
+  
   Serial.begin(115200);
   Serial2.setRxBufferSize(16384);
   Serial2.begin(S3_UART_BAUD, SERIAL_8N1, S3_UART_RX_PIN, S3_UART_TX_PIN);
@@ -181,6 +186,10 @@ void loop() {
       } else if (cmdLine.startsWith("CMD|VOL|")) {
         int v = constrain(cmdLine.substring(8).toInt(), 0, 100);
         a2dp_source.set_volume((uint8_t)v);
+      } else if (cmdLine == "CMD|MUTE|1") {
+        digitalWrite(DAC_XSMT_PIN, LOW);
+      } else if (cmdLine == "CMD|MUTE|0") {
+        digitalWrite(DAC_XSMT_PIN, HIGH);
       }
       cmdLine = "";
     } else if (b >= 32 && b < 127) {
