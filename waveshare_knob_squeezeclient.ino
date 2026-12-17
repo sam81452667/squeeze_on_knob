@@ -3,6 +3,7 @@
 // --
 // setup as Waveshare ESP32-S3-Touch-AMOLED-1.8 (or esp32s3-dev module) 
 // USB mode: USB-OTG (TinyUSB)
+// USB on CDC enabled
 // Flash Size: 16MB (128Mb)
 // Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)
 // PSRAM: OPI PSRAM
@@ -62,6 +63,60 @@ char     LMS_IP_CFG[40] = "";   // Optional static/routed Lyrion server IP (e.g.
 uint16_t LMS_PORT_CFG   = 9000; // Default Lyrion HTTP port
 
 WiFiServer sdHttpServer(8080);
+
+// --- Secondary ESP32 Classic Bluetooth A2DP Bridge (Schematic: S3 TX=GPIO38, RX=GPIO48) ---
+#define BT_UART_TX_PIN 48
+#define BT_UART_RX_PIN 38
+#define BT_UART_BAUD   2000000
+
+static bool   btConnected    = false;
+static String btActiveName   = "";
+static String btStatusText   = "Disconnected";
+static String btFoundNames[16];
+static int    btFoundCount   = 0;
+uint8_t volumePctToI2sSteps(int pct);
+void loadOrCreateSdSettings();
+void setBrowseEntry(int idx, const String& lbl, const String& id, const String& cmd, bool hasSub, bool play);
+void setScreenSubmenu();
+String extractArtistAlbumFromPath(const String& fullPath);
+void loadSdCoverArt(const String& trackPath);
+void collectSdTracksRecursive(const String& dirPath);
+String buildSdStreamUrl(const String& sdPath);
+bool loadM3uIntoQueue(const String& m3uPath);
+
+void btSendCmd(const String& cmd) {
+  Serial.printf("[BT-S3] TX -> %s\n", cmd.c_str());
+  Serial1.print(cmd + "\n");
+}
+
+void audio_process_i2s(int32_t* outBuff, int16_t validSamples, bool* continueI2S) {
+  if (continueI2S) *continueI2S = true;
+  if (!btConnected || validSamples <= 0 || !outBuff) return;
+
+  static int16_t pcm16[512];
+  int idx = 0;
+  while (idx < validSamples) {
+    int chunk = min((int)(validSamples - idx), 512);
+    for (int i = 0; i < chunk; i++) {
+      pcm16[i] = (int16_t)(outBuff[idx + i] >> 16);
+    }
+    uint16_t byteLen = (uint16_t)(chunk * sizeof(int16_t));
+    unsigned long t0 = millis();
+    while (Serial1.availableForWrite() < (int)(byteLen + 5) && millis() - t0 < 5) {
+      delayMicroseconds(100);
+    }
+    if (Serial1.availableForWrite() >= (int)(byteLen + 5)) {
+      uint8_t lo = (uint8_t)(byteLen & 0xFF);
+      uint8_t hi = (uint8_t)((byteLen >> 8) & 0xFF);
+      uint8_t chk = (uint8_t)(0xAA ^ 0x55 ^ lo ^ hi);
+      uint8_t hdr[5] = { 0xAA, 0x55, lo, hi, chk };
+      Serial1.write(hdr, 5);
+      Serial1.write((const uint8_t*)pcm16, byteLen);
+    }
+    idx += chunk;
+  }
+}
+
 bool      sdShareViaLyrion = false; // false = Local DAC (offline), true = Stream via Lyrion even for self
 
 static SemaphoreHandle_t sdBusMutex = nullptr;
@@ -715,7 +770,7 @@ void handleSlimServerFrame() {
 
         // If Lyrion Net is streaming a local .m4a file back to this knob, play it directly via native CODEC_M4A
         bool playedDirectM4a = false;
-        if (streamHost == WiFi.localIP() && streamPath.startsWith("/sd/")) {
+        if (streamPath.startsWith("/sd/")) {
           int pPos = streamPath.indexOf("?p=");
           if (pPos >= 0) {
             String sdPath = urlDecodeStr(streamPath.substring(pPos + 3));
@@ -892,6 +947,81 @@ static void on_menu_row_clicked(lv_event_t* e) {
   }
 }
 
+bool viewingBtMenu = false;
+void setBluetoothSubmenu();
+
+void pollBtBridgeUart() {
+  static String rxLine = "";
+  while (Serial1.available()) {
+    char c = (char)Serial1.read();
+    if (c == '\n') {
+      rxLine.trim();
+      if (rxLine.length() > 0) {
+        Serial.printf("[BT-UART] %s\n", rxLine.c_str());
+      }
+    if (rxLine.startsWith("READY|")) {
+      btConnected  = false;
+      btActiveName = "";
+      btStatusText = "Disconnected";
+      if (viewingBtMenu) setBluetoothSubmenu();
+    } else if (rxLine == "SCANNING|0") {
+        if (!btConnected && btStatusText == "Scanning...") {
+          btStatusText = (btFoundCount > 0) ? "Select Speaker" : "None found";
+        }
+        if (viewingBtMenu) {
+          setBluetoothSubmenu();
+        }
+      } else if (rxLine.startsWith("DEV|")) {
+        // DEV|<mac>|<name>|<rssi>
+        int p1 = rxLine.indexOf('|', 4);
+        int p2 = (p1 > 0) ? rxLine.indexOf('|', p1 + 1) : -1;
+        String devName = (p1 > 0 && p2 > p1) ? rxLine.substring(p1 + 1, p2) : "";
+        devName.trim();
+        if (devName.length() > 0 && btFoundCount < 16) {
+          bool dup = false;
+          for (int i = 0; i < btFoundCount; i++) {
+            if (btFoundNames[i] == devName) { dup = true; break; }
+          }
+          if (!dup) {
+            btFoundNames[btFoundCount++] = devName;
+            Serial.printf("[BT-S3] Discovered speaker: %s\n", devName.c_str());
+            if (viewingBtMenu) {
+              setBluetoothSubmenu();
+            }
+          }
+        }
+      } else if (rxLine.startsWith("STATE|")) {
+        // STATE|<CONNECTED|CONNECTING|DISCONNECTED>|<name>
+        int p1 = rxLine.indexOf('|', 6);
+        String st  = (p1 > 6) ? rxLine.substring(6, p1) : rxLine.substring(6);
+        String nm  = (p1 > 6) ? rxLine.substring(p1 + 1) : "";
+        nm.trim();
+        if (st == "CONNECTED") {
+          btConnected  = true;
+          btActiveName = nm;
+          btStatusText = "Connected: " + nm;
+          btSendCmd("CMD|MUTE|1");
+        } else if (st == "CONNECTING") {
+          btConnected  = false;
+          btStatusText = "Connecting: " + nm;
+        } else {
+          btConnected  = false;
+          btActiveName = "";
+          btStatusText = "Disconnected";
+          btSendCmd("CMD|MUTE|0");
+        }
+        Serial.printf("[BT-S3] %s\n", btStatusText.c_str());
+        if (viewingBtMenu) {
+          setBluetoothSubmenu();
+        }
+      }
+      rxLine = "";
+    } else if (c >= 32 && c < 127) {
+      rxLine += c;
+    }
+  }
+}
+
 void setRootMenu();
 void setMyMusicSubmenu();
 void setSettingsSubmenu();
@@ -1058,6 +1188,7 @@ void handleMenuActionsInLoop() {
       if (prev.cmd == "root") setRootMenu();
       else if (prev.cmd == "root_mymusic") setMyMusicSubmenu();
       else if (prev.cmd == "root_settings") setSettingsSubmenu();
+      else if (prev.cmd == "root_bt") setBluetoothSubmenu();
       else if (prev.cmd == "sd_dir") loadSdDirectory(prev.parentId);
       else fetchLmsBrowseList(prev.cmd, prev.parentId);
 
@@ -1093,6 +1224,27 @@ void handleMenuActionsInLoop() {
       }
       setScreenSubmenu();
     } 
+    else if (itemCmd == "root_bt") {
+      if (browseDepth < 6) {
+        browseStack[browseDepth++] = { "Bluetooth", "root_settings", "", idx };
+      }
+      setBluetoothSubmenu();
+    }
+    else if (itemCmd == "bt_scan") {
+      btFoundCount = 0;
+      btStatusText = "Scanning...";
+      btSendCmd("CMD|SCAN");
+      setBluetoothSubmenu();
+    }
+    else if (itemCmd == "bt_conn") {
+      btStatusText = "Connecting: " + itemId;
+      btSendCmd("CMD|CONN|" + itemId);
+      setBluetoothSubmenu();
+    }
+    else if (itemCmd == "bt_disc") {
+      btSendCmd("CMD|DISC");
+      setBluetoothSubmenu();
+    }
     else if (itemCmd == "root_players") {
       if (browseDepth < 5) browseStack[browseDepth++] = { "Menu", "root", "", idx };
       fetchLmsPlayersList();
@@ -1203,7 +1355,7 @@ void handleMenuActionsInLoop() {
       sdShareViaLyrion = !sdShareViaLyrion;
       saveSettingsToNvs();
       setSettingsSubmenu();
-      menuIndex = 1;
+      menuIndex = 2;
       menuDirty = true;
     }
     else if (itemCmd == "usb_msc") {
@@ -1227,7 +1379,7 @@ void handleMenuActionsInLoop() {
       sleepTimerOrigVol = -1;
       uiNeedsSync = true;
       setSettingsSubmenu();
-      menuIndex = 2; // Keep Sleep Timer centered at row 2 in the 5-item Settings menu!
+      menuIndex = 3;
       menuDirty = true;
     }
     else if (itemCmd == "boot_flash") {
@@ -1532,6 +1684,7 @@ void setBrowseEntry(int idx, const String& lbl, const String& id, const String& 
 }
 
 void setRootMenu() {
+  viewingBtMenu = false;
   browseDepth = 0;
   browseCount = 7;
   setBrowseEntry(0, LV_SYMBOL_PLUS      "  Save to Favorites.m3u", "", "sd_fav_add",    false, false);
@@ -1558,12 +1711,33 @@ void setMyMusicSubmenu() {
 }
 
 void setSettingsSubmenu() {
-  browseCount = 5;
+  viewingBtMenu = false;
+  browseCount = 6;
   setBrowseEntry(0, LV_SYMBOL_IMAGE    "  Screen",                   "", "root_screen",     true,  false);
-  setBrowseEntry(1, sdShareViaLyrion ? "SD Play: Lyrion Net" : "SD Play: Local DAC", "", "set_sd_mode", false, false);
-  setBrowseEntry(2, LV_SYMBOL_BELL     "  " + formatSleepTimerLabel(), "", "set_sleep_timer", false, false);
-  setBrowseEntry(3, LV_SYMBOL_USB      "  USB Drive Mode",           "", "usb_msc",         false, false);
-  setBrowseEntry(4, LV_SYMBOL_REFRESH  "  Bootloader (Flash)",       "", "boot_flash",      false, false);
+  setBrowseEntry(1, LV_SYMBOL_BLUETOOTH"  Bluetooth Speaker",        "", "root_bt",         true,  false);
+  setBrowseEntry(2, sdShareViaLyrion ? "SD Play: Lyrion Net" : "SD Play: Local DAC", "", "set_sd_mode", false, false);
+  setBrowseEntry(3, LV_SYMBOL_BELL     "  " + formatSleepTimerLabel(), "", "set_sleep_timer", false, false);
+  setBrowseEntry(4, LV_SYMBOL_USB      "  USB Drive Mode",           "", "usb_msc",         false, false);
+  setBrowseEntry(5, LV_SYMBOL_REFRESH  "  Bootloader (Flash)",       "", "boot_flash",      false, false);
+  menuIndex = 0;
+  menuDirty = true;
+}
+
+void setBluetoothSubmenu() {
+  viewingBtMenu = true;
+  browseCount = 0;
+  setBrowseEntry(browseCount++, LV_SYMBOL_REFRESH "  Scan Speakers (" + btStatusText + ")", "", "bt_scan", false, false);
+  if (btConnected || btStatusText.startsWith("Connecting")) {
+    setBrowseEntry(browseCount++, LV_SYMBOL_CLOSE "  Disconnect (" + btActiveName + ")", "", "bt_disc", false, false);
+  }
+  for (int i = 0; i < btFoundCount && browseCount < MAX_BROWSE_ITEMS; i++) {
+    bool isAct = (btConnected && btActiveName == btFoundNames[i]);
+    String pfx = isAct ? (LV_SYMBOL_OK "  ") : (LV_SYMBOL_AUDIO "  ");
+    setBrowseEntry(browseCount++, pfx + btFoundNames[i], btFoundNames[i], "bt_conn", false, false);
+  }
+  if (btFoundCount == 0) {
+    setBrowseEntry(browseCount++, "Tap Scan to find speakers", "", "noop", false, false);
+  }
   menuIndex = 0;
   menuDirty = true;
 }
@@ -1875,13 +2049,8 @@ void playSdTrackAtIndex(int idx) {
 
   String lowerPath = path;
   lowerPath.toLowerCase();
-  bool started = false;
-  if (lowerPath.endsWith(".m4a")) {
-    String localUrl = String("http://") + "127.0.0.1" + ":8080/sd/track.aac?p=" + urlEncodePath(path);
-    started = audio.connecttohost(localUrl.c_str());
-  } else {
-    started = audio.connecttoFS(SD_MMC, path.c_str());
-  }
+  bool started = audio.connecttoFS(SD_MMC, path.c_str());
+
   if (started) {
     audio.setVolume(volumePctToI2sSteps(curVolume));
     sdTrackStartMs = millis();
@@ -3428,7 +3597,9 @@ void setup() {
     });
 
     Audio::audio_info_callback = [](Audio::msg_t m) {
-      if (m.msg != nullptr && strstr(m.msg, "syncword found") == nullptr) {
+      if (m.msg != nullptr &&
+          strstr(m.msg, "syncword found") == nullptr &&
+          strstr(m.msg, "framesize is 0") == nullptr) {
         Serial.printf("[AUDIO:%s] %s\n", Audio::eventStr[m.e], m.msg);
       }
       if (m.e == Audio::evt_id3data && m.msg != nullptr) {
@@ -3442,6 +3613,11 @@ void setup() {
 
     // 3. Set initial volume (now uses your linear curve immediately)
     audio.setVolume(30);
+
+    
+    // 4. Initialize 2 Mbps internal UART link to secondary ESP32 Classic BT co-processor
+    Serial1.setTxBufferSize(16384);
+    Serial1.begin(BT_UART_BAUD, SERIAL_8N1, BT_UART_RX_PIN, BT_UART_TX_PIN);
 
   SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN, SD_D1_PIN, SD_D2_PIN, SD_D3_PIN);
   if (SD_MMC.begin("/sdcard", true, false, 20000)) { // true = 1-bit SDMMC (avoids GPIO 42 JTAG contention & AudioBuffer corruption!)
@@ -3555,7 +3731,15 @@ void loop() {
     return;
   }
   audio.loop();
+  pollBtBridgeUart();
   unsigned long now = millis();
+
+  static bool lastDacUnmuted = false;
+  bool wantDacUnmuted = (isPlaying && !btConnected);
+  if (wantDacUnmuted != lastDacUnmuted) {
+    lastDacUnmuted = wantDacUnmuted;
+    btSendCmd(wantDacUnmuted ? "CMD|MUTE|0" : "CMD|MUTE|1");
+  }
 
   // Always handle Menu, Settings, USB Drive Mode & SD Card controls BEFORE checking Wi-Fi!
   handleMenuActionsInLoop();
