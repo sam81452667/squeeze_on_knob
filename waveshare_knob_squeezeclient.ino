@@ -73,6 +73,9 @@ static bool   btConnected    = false;
 static String btActiveName   = "";
 static String btStatusText   = "Disconnected";
 static String btFoundNames[16];
+String btSavedNames[6];
+String btSavedMacs[6];
+int    btSavedCount = 0;
 static int    btFoundCount   = 0;
 uint8_t volumePctToI2sSteps(int pct);
 void loadOrCreateSdSettings();
@@ -84,14 +87,45 @@ void collectSdTracksRecursive(const String& dirPath);
 String buildSdStreamUrl(const String& sdPath);
 bool loadM3uIntoQueue(const String& m3uPath);
 
+struct M4aStreamContext {
+  uint8_t*       moovBuf;
+  uint8_t        aacProfile;
+  uint8_t        srIndex;
+  uint8_t        chanCfg;
+  const uint8_t* stszPtr;
+  uint32_t       stszCount;
+  uint32_t       stszFixed;
+  const uint8_t* stscPtr;
+  uint32_t       stscCount;
+  const uint8_t* stcoPtr;
+  uint32_t       stcoCount;
+  bool           isCo64;
+  uint32_t       curChunk;
+  uint32_t       curSampleInChunk;
+  uint32_t       curSampleIdx;
+  uint32_t       stscIdx;
+  uint64_t       curFileOffset;
+  uint8_t        frameBuf[4104]; // 7-byte ADTS header + max AAC frame
+  uint16_t       frameLen;
+  uint16_t       framePos;
+};
+
+static SemaphoreHandle_t btUartMutex = nullptr;
+
+
 void btSendCmd(const String& cmd) {
+  if (!btUartMutex) btUartMutex = xSemaphoreCreateMutex();
   Serial.printf("[BT-S3] TX -> %s\n", cmd.c_str());
-  Serial1.print(cmd + "\n");
+  if (xSemaphoreTake(btUartMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    Serial1.print("\n" + cmd + "\n");
+    xSemaphoreGive(btUartMutex);
+  }
 }
 
 void audio_process_i2s(int32_t* outBuff, int16_t validSamples, bool* continueI2S) {
   if (continueI2S) *continueI2S = true;
   if (!btConnected || validSamples <= 0 || !outBuff) return;
+  if (!btUartMutex) btUartMutex = xSemaphoreCreateMutex();
 
   static int16_t pcm16[512];
   int idx = 0;
@@ -110,8 +144,11 @@ void audio_process_i2s(int32_t* outBuff, int16_t validSamples, bool* continueI2S
       uint8_t hi = (uint8_t)((byteLen >> 8) & 0xFF);
       uint8_t chk = (uint8_t)(0xAA ^ 0x55 ^ lo ^ hi);
       uint8_t hdr[5] = { 0xAA, 0x55, lo, hi, chk };
-      Serial1.write(hdr, 5);
-      Serial1.write((const uint8_t*)pcm16, byteLen);
+      if (xSemaphoreTake(btUartMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+        Serial1.write(hdr, 5);
+        Serial1.write((const uint8_t*)pcm16, byteLen);
+        xSemaphoreGive(btUartMutex);
+      }
     }
     idx += chunk;
   }
@@ -990,6 +1027,27 @@ void pollBtBridgeUart() {
             }
           }
         }
+      } else if (rxLine.startsWith("SAVED|")) {
+        // SAVED|<mac>|<name>
+        int p1 = rxLine.indexOf('|', 6);
+        String mac  = (p1 > 6) ? rxLine.substring(6, p1) : "";
+        String name = (p1 > 6) ? rxLine.substring(p1 + 1) : "";
+        mac.trim();
+        name.trim();
+        if (mac.length() == 17 && name.length() > 0) {
+          int existing = -1;
+          for (int i = 0; i < btSavedCount; i++) {
+            if (btSavedMacs[i].equalsIgnoreCase(mac)) { existing = i; break; }
+          }
+          if (existing >= 0) {
+            btSavedNames[existing] = name;
+          } else if (btSavedCount < 6) {
+            btSavedMacs[btSavedCount]  = mac;
+            btSavedNames[btSavedCount] = name;
+            btSavedCount++;
+          }
+          if (viewingBtMenu) setBluetoothSubmenu();
+        }
       } else if (rxLine.startsWith("STATE|")) {
         // STATE|<CONNECTED|CONNECTING|DISCONNECTED>|<name>
         int p1 = rxLine.indexOf('|', 6);
@@ -998,12 +1056,13 @@ void pollBtBridgeUart() {
         nm.trim();
         if (st == "CONNECTED") {
           btConnected  = true;
-          btActiveName = nm;
-          btStatusText = "Connected: " + nm;
+          if (nm.length() > 0) btActiveName = nm;
+          btStatusText = (btActiveName.length() > 0) ? ("Connected: " + btActiveName) : "Connected";
           btSendCmd("CMD|MUTE|1");
         } else if (st == "CONNECTING") {
           btConnected  = false;
-          btStatusText = "Connecting: " + nm;
+          if (nm.length() > 0) btActiveName = nm;
+          btStatusText = (btActiveName.length() > 0) ? ("Connecting: " + btActiveName) : "Connecting...";
         } else {
           btConnected  = false;
           btActiveName = "";
@@ -1228,12 +1287,8 @@ void handleMenuActionsInLoop() {
       if (browseDepth < 6) {
         browseStack[browseDepth++] = { "Bluetooth", "root_settings", "", idx };
       }
-      setBluetoothSubmenu();
-    }
-    else if (itemCmd == "bt_scan") {
-      btFoundCount = 0;
-      btStatusText = "Scanning...";
-      btSendCmd("CMD|SCAN");
+      btSavedCount = 0;
+      btSendCmd("CMD|QUERY");
       setBluetoothSubmenu();
     }
     else if (itemCmd == "bt_conn") {
@@ -1241,8 +1296,28 @@ void handleMenuActionsInLoop() {
       btSendCmd("CMD|CONN|" + itemId);
       setBluetoothSubmenu();
     }
+    else if (itemCmd == "bt_conn_saved") {
+    // itemId = "<mac>|<name>"
+    int sep = itemId.indexOf('|');
+    String mac  = (sep > 0) ? itemId.substring(0, sep) : "";
+    String name = (sep > 0) ? itemId.substring(sep + 1) : itemId;
+    btActiveName = name;
+    btStatusText = "Connecting: " + name;
+    btSendCmd("CMD|CONN_MAC|" + mac + "|" + name);
+    setBluetoothSubmenu();
+    }
     else if (itemCmd == "bt_disc") {
+      btConnected  = false;
+      btActiveName = "";
+      btStatusText = "Disconnected";
       btSendCmd("CMD|DISC");
+      btSendCmd("CMD|MUTE|0");
+      setBluetoothSubmenu();
+    }
+    else if (itemCmd == "bt_scan") {
+      btFoundCount = 0;
+      btStatusText = "Scanning...";
+      btSendCmd("CMD|SCAN");
       setBluetoothSubmenu();
     }
     else if (itemCmd == "root_players") {
@@ -1457,12 +1532,12 @@ void handleMenuActionsInLoop() {
         menuDirty = true;
         lastMetaMs = 0;
       }
-    }
-        else if (itemCmd == "sd_m3u") {
+    } else if (itemCmd == "sd_m3u") {
       if (loadM3uIntoQueue(itemId)) {
         bool useLyrionNetwork = (activeTargetId[0] != '\0') || sdShareViaLyrion;
         if (useLyrionNetwork && lmsFound && WiFi.status() == WL_CONNECTED) {
-          String firstPath = String(sdQueue[0]); // (use sdQueue[targetIdx] in sd_file)
+          String firstPath = String(sdQueue[0]);
+          bool firstIsHttp = firstPath.startsWith("http://") || firstPath.startsWith("https://");
           if (activeTargetId[0] == '\0') {
             audio.stopSong();
             playingFromSd = false;
@@ -1470,19 +1545,26 @@ void handleMenuActionsInLoop() {
           }
           int slash = firstPath.lastIndexOf('/');
           String firstTitle = (slash >= 0) ? firstPath.substring(slash + 1) : firstPath;
-          int dot1 = firstTitle.lastIndexOf('.');
-          if (dot1 > 0) firstTitle = firstTitle.substring(0, dot1);
+          if (!firstIsHttp) {
+            int dot1 = firstTitle.lastIndexOf('.');
+            if (dot1 > 0) firstTitle = firstTitle.substring(0, dot1);
+          }
           firstTitle.replace("\"", "'");
-          sendLmsJsonRpc("[\"playlist\",\"play\",\"" + buildSdStreamUrl(firstPath) + "\",\"" + firstTitle + "\"]");
+          String firstUrl = firstIsHttp ? firstPath : buildSdStreamUrl(firstPath);
+          sendLmsJsonRpc("[\"playlist\",\"play\",\"" + firstUrl + "\",\"" + firstTitle + "\"]");
 
           for (int q = 1; q < sdQueueCount; q++) {
             String nextPath = String(sdQueue[q]);
+            bool nextIsHttp = nextPath.startsWith("http://") || nextPath.startsWith("https://");
             int s2 = nextPath.lastIndexOf('/');
             String nextTitle = (s2 >= 0) ? nextPath.substring(s2 + 1) : nextPath;
-            int dot2 = nextTitle.lastIndexOf('.');
-            if (dot2 > 0) nextTitle = nextTitle.substring(0, dot2);
+            if (!nextIsHttp) {
+              int dot2 = nextTitle.lastIndexOf('.');
+              if (dot2 > 0) nextTitle = nextTitle.substring(0, dot2);
+            }
             nextTitle.replace("\"", "'");
-            sendLmsJsonRpc("[\"playlist\",\"add\",\"" + buildSdStreamUrl(nextPath) + "\",\"" + nextTitle + "\"]");
+            String nextUrl = nextIsHttp ? nextPath : buildSdStreamUrl(nextPath);
+            sendLmsJsonRpc("[\"playlist\",\"add\",\"" + nextUrl + "\",\"" + nextTitle + "\"]");
           }
         } else {
           playSdTrackAtIndex(0);
@@ -1493,6 +1575,7 @@ void handleMenuActionsInLoop() {
         lastMetaMs = 0;
       }
     }
+
     else if (itemCmd == "sd_fav_add") {
       if (sdMounted && lastPlayedSdPath.length() > 0 && SD_MMC.exists(lastPlayedSdPath.c_str())) {
         if (!SD_MMC.exists("/00-Playlists")) SD_MMC.mkdir("/00-Playlists");
@@ -1728,14 +1811,27 @@ void setBluetoothSubmenu() {
   browseCount = 0;
   setBrowseEntry(browseCount++, LV_SYMBOL_REFRESH "  Scan Speakers (" + btStatusText + ")", "", "bt_scan", false, false);
   if (btConnected || btStatusText.startsWith("Connecting")) {
-    setBrowseEntry(browseCount++, LV_SYMBOL_CLOSE "  Disconnect (" + btActiveName + ")", "", "bt_disc", false, false);
+    String discLabel = (btActiveName.length() > 0)
+      ? (LV_SYMBOL_CLOSE "  Disconnect (" + btActiveName + ")")
+      : (LV_SYMBOL_CLOSE "  Disconnect");
+    setBrowseEntry(browseCount++, discLabel, "", "bt_disc", false, false);
+  }
+  for (int i = 0; i < btSavedCount && browseCount < MAX_BROWSE_ITEMS; i++) {
+    bool isAct = (btConnected && btActiveName.equalsIgnoreCase(btSavedNames[i]));
+    String pfx = isAct ? (LV_SYMBOL_OK "  ") : (LV_SYMBOL_BLUETOOTH "  ");
+    setBrowseEntry(browseCount++, pfx + btSavedNames[i], btSavedMacs[i] + "|" + btSavedNames[i], "bt_conn_saved", false, false);
   }
   for (int i = 0; i < btFoundCount && browseCount < MAX_BROWSE_ITEMS; i++) {
-    bool isAct = (btConnected && btActiveName == btFoundNames[i]);
+    bool alreadySaved = false;
+    for (int s = 0; s < btSavedCount; s++) {
+      if (btSavedNames[s].equalsIgnoreCase(btFoundNames[i])) { alreadySaved = true; break; }
+    }
+    if (alreadySaved) continue;
+    bool isAct = (btConnected && btActiveName.equalsIgnoreCase(btFoundNames[i]));
     String pfx = isAct ? (LV_SYMBOL_OK "  ") : (LV_SYMBOL_AUDIO "  ");
     setBrowseEntry(browseCount++, pfx + btFoundNames[i], btFoundNames[i], "bt_conn", false, false);
   }
-  if (btFoundCount == 0) {
+  if (btSavedCount == 0 && btFoundCount == 0) {
     setBrowseEntry(browseCount++, "Tap Scan to find speakers", "", "noop", false, false);
   }
   menuIndex = 0;
@@ -1795,13 +1891,19 @@ bool loadM3uIntoQueue(const String& m3uPath) {
     line.trim();
     if (line.length() == 0 || line.startsWith("#")) continue;
 
-    String resolved = resolveM3uTrackPath(m3uDir, line);
-    if (SD_MMC.exists(resolved.c_str())) {
-      snprintf(sdQueue[sdQueueCount++], 160, "%s", resolved.c_str());
+    String lowerLine = line;
+    lowerLine.toLowerCase();
+    if (lowerLine.startsWith("http://") || lowerLine.startsWith("https://")) {
+      snprintf(sdQueue[sdQueueCount++], 160, "%s", line.c_str());
+    } else {
+      String resolved = resolveM3uTrackPath(m3uDir, line);
+      if (SD_MMC.exists(resolved.c_str())) {
+        snprintf(sdQueue[sdQueueCount++], 160, "%s", resolved.c_str());
+      }
     }
   }
   f.close();
-  Serial.printf("[M3U] Loaded %d valid tracks from %s\n", sdQueueCount, m3uPath.c_str());
+  Serial.printf("[M3U] Loaded %d valid tracks/streams from %s\n", sdQueueCount, m3uPath.c_str());
   return sdQueueCount > 0;
 }
 
@@ -2049,7 +2151,20 @@ void playSdTrackAtIndex(int idx) {
 
   String lowerPath = path;
   lowerPath.toLowerCase();
-  bool started = audio.connecttoFS(SD_MMC, path.c_str());
+  bool isWebStream = lowerPath.startsWith("http://") || lowerPath.startsWith("https://");
+
+  if (!isWebStream) {
+    loadSdCoverArt(path);
+  }
+  
+  bool started = false;
+  if (isWebStream) {
+    started = audio.connecttohost(path.c_str());
+  } else if (lowerPath.endsWith(".m4a")) {
+    started = audio.connecttohost(buildSdStreamUrl(path).c_str());
+  } else {
+    started = audio.connecttoFS(SD_MMC, path.c_str());
+  }
 
   if (started) {
     audio.setVolume(volumePctToI2sSteps(curVolume));
@@ -3214,10 +3329,12 @@ struct M4aCacheEntry {
 #define MAX_M4A_CACHE 2
 static M4aCacheEntry m4aCache[MAX_M4A_CACHE];
 
+
 struct SdStreamSlot {
   bool       active;
   bool       isM4a;
   int        m4aCacheIdx;
+  M4aStreamContext* m4aStream;
   WiFiClient client;
   File       file;
   size_t     offset;
@@ -3250,6 +3367,13 @@ void closeSdSlot(int idx) {
     sdSlots[idx].file.close();
     if (sdBusMutex) xSemaphoreGive(sdBusMutex);
   }
+  if (sdSlots[idx].m4aStream) {
+    if (sdSlots[idx].m4aStream->moovBuf) {
+      free(sdSlots[idx].m4aStream->moovBuf);
+    }
+    free(sdSlots[idx].m4aStream);
+    sdSlots[idx].m4aStream = nullptr;
+  }
   if (sdSlots[idx].isM4a && sdSlots[idx].m4aCacheIdx >= 0 && sdSlots[idx].m4aCacheIdx < MAX_M4A_CACHE) {
     int cIdx = sdSlots[idx].m4aCacheIdx;
     if (m4aCache[cIdx].refCount > 0) m4aCache[cIdx].refCount--;
@@ -3258,11 +3382,11 @@ void closeSdSlot(int idx) {
   if (sdSlots[idx].client) {
     sdSlots[idx].client.stop();
   }
-  sdSlots[idx].active    = false;
-  sdSlots[idx].isM4a     = false;
+  sdSlots[idx].active      = false;
+  sdSlots[idx].isM4a       = false;
   sdSlots[idx].m4aCacheIdx = -1;
-  sdSlots[idx].offset    = 0;
-  sdSlots[idx].remaining = 0;
+  sdSlots[idx].offset      = 0;
+  sdSlots[idx].remaining   = 0;
 
   bool anyM4a = false;
   for (int i = 0; i < MAX_SD_HTTP_SLOTS; i++) {
@@ -3270,6 +3394,176 @@ void closeSdSlot(int idx) {
   }
   m4aStreamBusy = anyM4a;
 }
+
+
+M4aStreamContext* openStreamingM4aContext(const String& m4aPath, File& outFile, size_t& outTotalAdts) {
+  outFile = SD_MMC.open(m4aPath.c_str(), FILE_READ);
+  if (!outFile || outFile.isDirectory()) {
+    if (outFile) outFile.close();
+    return nullptr;
+  }
+
+  size_t fileSize = outFile.size();
+  uint8_t* moovBuf = nullptr;
+  size_t   moovLen = 0;
+
+  size_t pos = 0;
+  while (pos + 8 <= fileSize) {
+    outFile.seek(pos);
+    uint64_t boxSize = readBe32(outFile);
+    uint32_t boxType = readBe32(outFile);
+    size_t hdrLen = 8;
+    if (boxSize == 1 && pos + 16 <= fileSize) {
+      uint8_t ext[8];
+      outFile.read(ext, 8);
+      boxSize = bufBe64(ext);
+      hdrLen = 16;
+    } else if (boxSize == 0) {
+      boxSize = fileSize - pos;
+    }
+    if (boxSize < hdrLen || pos + boxSize > fileSize) break;
+    if (boxType == 0x6D6F6F76) { // 'moov'
+      moovLen = (size_t)(boxSize - hdrLen);
+      if (moovLen > 0 && moovLen < 3145728) {
+        moovBuf = (uint8_t*)ps_malloc(moovLen);
+        if (moovBuf) {
+          outFile.seek(pos + hdrLen);
+          outFile.read(moovBuf, moovLen);
+        }
+      }
+      break;
+    }
+    pos += (size_t)boxSize;
+  }
+
+  if (!moovBuf) { outFile.close(); return nullptr; }
+
+  M4aStreamContext* ctx = (M4aStreamContext*)ps_calloc(1, sizeof(M4aStreamContext));
+  if (!ctx) { free(moovBuf); outFile.close(); return nullptr; }
+  ctx->moovBuf    = moovBuf;
+  ctx->aacProfile = 1;
+  ctx->srIndex    = 4;
+  ctx->chanCfg    = 2;
+
+  bool hasMp4a = false;
+  for (size_t i = 0; i + 8 <= moovLen; i++) {
+    uint32_t sz = bufBe32(moovBuf + i);
+    uint32_t tp = bufBe32(moovBuf + i + 4);
+    if (sz < 12 || i + sz > moovLen) continue;
+
+    if (tp == 0x6D703461) {
+      hasMp4a = true;
+    } else if (tp == 0x65736473 && sz >= 26) {
+      for (size_t k = i + 12; k + 5 < i + sz; k++) {
+        if (moovBuf[k] == 0x05) {
+          size_t dPos = k + 1;
+          uint32_t dLen = 0;
+          int lenBytes = 0;
+          while (dPos < i + sz && lenBytes < 4) {
+            uint8_t b = moovBuf[dPos++];
+            lenBytes++;
+            dLen = (dLen << 7) | (b & 0x7F);
+            if ((b & 0x80) == 0) break;
+          }
+          if (dLen >= 2 && dLen <= 16 && dPos + 1 < i + sz) {
+            uint16_t asc = ((uint16_t)moovBuf[dPos] << 8) | moovBuf[dPos + 1];
+            uint8_t objType = (asc >> 11) & 0x1F;
+            uint8_t candSr  = (asc >> 7) & 0x0F;
+            uint8_t candCh  = (asc >> 3) & 0x0F;
+            if ((objType == 2 || objType == 5 || objType == 29) && candSr <= 11 && candCh >= 1 && candCh <= 6) {
+              ctx->aacProfile = 1;
+              ctx->srIndex    = candSr;
+              ctx->chanCfg    = candCh;
+              break;
+            }
+          }
+        }
+      }
+    } else if (tp == 0x7374737A && sz >= 20) {
+      ctx->stszFixed = bufBe32(moovBuf + i + 12);
+      ctx->stszCount = bufBe32(moovBuf + i + 16);
+      if (ctx->stszFixed == 0 && i + 20 + (size_t)ctx->stszCount * 4 <= i + sz) {
+        ctx->stszPtr = moovBuf + i + 20;
+      }
+    } else if (tp == 0x73747363 && sz >= 16) {
+      ctx->stscCount = bufBe32(moovBuf + i + 12);
+      if (i + 16 + (size_t)ctx->stscCount * 12 <= i + sz) {
+        ctx->stscPtr = moovBuf + i + 16;
+      }
+    } else if ((tp == 0x7374636F || tp == 0x636F3634) && sz >= 16) {
+      ctx->isCo64 = (tp == 0x636F3634);
+      ctx->stcoCount = bufBe32(moovBuf + i + 12);
+      size_t entrySz = ctx->isCo64 ? 8 : 4;
+      if (i + 16 + (size_t)ctx->stcoCount * entrySz <= i + sz) {
+        ctx->stcoPtr = moovBuf + i + 16;
+      }
+    }
+  }
+
+  if (!hasMp4a || ctx->stszCount == 0 || !ctx->stcoPtr || ctx->stcoCount == 0) {
+    free(moovBuf);
+    free(ctx);
+    outFile.close();
+    return nullptr;
+  }
+
+  size_t totalAdts = 0;
+  for (uint32_t s = 0; s < ctx->stszCount; s++) {
+    uint32_t fsz = (ctx->stszFixed > 0) ? ctx->stszFixed : bufBe32(ctx->stszPtr + s * 4);
+    totalAdts += (size_t)fsz + 7;
+  }
+
+  ctx->curFileOffset = ctx->isCo64 ? bufBe64(ctx->stcoPtr) : bufBe32(ctx->stcoPtr);
+  outTotalAdts = totalAdts;
+  Serial.printf("[M4A-STREAM] Opened streaming ADTS (%u bytes, %u frames) for %s\n",
+                (unsigned)totalAdts, (unsigned)ctx->stszCount, m4aPath.c_str());
+  return ctx;
+}
+
+bool fillNextAdtsFrame(M4aStreamContext* ctx, File& f) {
+  if (!ctx || ctx->curSampleIdx >= ctx->stszCount || ctx->curChunk >= ctx->stcoCount) return false;
+
+  uint32_t samplesInChunk = 1;
+  if (ctx->stscPtr && ctx->stscCount > 0) {
+    while (ctx->stscIdx + 1 < ctx->stscCount &&
+           (ctx->curChunk + 1) >= bufBe32(ctx->stscPtr + (ctx->stscIdx + 1) * 12)) {
+      ctx->stscIdx++;
+    }
+    samplesInChunk = bufBe32(ctx->stscPtr + ctx->stscIdx * 12 + 4);
+  }
+
+  if (ctx->curSampleInChunk >= samplesInChunk) {
+    ctx->curChunk++;
+    ctx->curSampleInChunk = 0;
+    if (ctx->curChunk >= ctx->stcoCount) return false;
+    ctx->curFileOffset = ctx->isCo64
+      ? bufBe64(ctx->stcoPtr + ctx->curChunk * 8)
+      : bufBe32(ctx->stcoPtr + ctx->curChunk * 4);
+  }
+
+  uint32_t fsz = (ctx->stszFixed > 0) ? ctx->stszFixed : bufBe32(ctx->stszPtr + ctx->curSampleIdx * 4);
+  if (fsz == 0 || fsz + 7 > sizeof(ctx->frameBuf)) return false;
+
+  uint16_t adtsLen = (uint16_t)(fsz + 7);
+  ctx->frameBuf[0] = 0xFF;
+  ctx->frameBuf[1] = 0xF1;
+  ctx->frameBuf[2] = (uint8_t)((ctx->aacProfile << 6) | (ctx->srIndex << 2) | ((ctx->chanCfg >> 2) & 0x01));
+  ctx->frameBuf[3] = (uint8_t)(((ctx->chanCfg & 0x03) << 6) | ((adtsLen >> 11) & 0x03));
+  ctx->frameBuf[4] = (uint8_t)((adtsLen >> 3) & 0xFF);
+  ctx->frameBuf[5] = (uint8_t)(((adtsLen & 0x07) << 5) | 0x1F);
+  ctx->frameBuf[6] = 0xFC;
+
+  f.seek((size_t)ctx->curFileOffset);
+  if (f.read(ctx->frameBuf + 7, fsz) != fsz) return false;
+
+  ctx->curFileOffset += fsz;
+  ctx->curSampleInChunk++;
+  ctx->curSampleIdx++;
+  ctx->frameLen = adtsLen;
+  ctx->framePos = 0;
+  return true;
+}
+
 
 void acceptNewSdHttpClient(WiFiClient& client) {
   client.setNoDelay(true);
@@ -3358,6 +3652,7 @@ void acceptNewSdHttpClient(WiFiClient& client) {
   size_t fileSize = 0;
   File   f;
   int    chosenCacheIdx = -1;
+  M4aStreamContext* streamCtx      = nullptr;
 
   if (isM4a) {
     if (isHead) {
@@ -3425,10 +3720,14 @@ void acceptNewSdHttpClient(WiFiClient& client) {
         m4aAdtsBuf                          = nullptr; // Ownership transferred to m4aCache[chosenCacheIdx]
         m4aAdtsLen                          = 0;
         m4aCachedPath                       = "";
+      } else {
+        // Large file (>6.5 MB): parse only the 'moov' table into PSRAM and stream ADTS frames from SD_MMC
+        chosenCacheIdx = -1;
+        streamCtx = openStreamingM4aContext(reqPath, f, fileSize);
       }
       if (sdBusMutex) xSemaphoreGive(sdBusMutex);
-
-      if (!m4aOk || !m4aCache[chosenCacheIdx].buf) {
+      
+      if ((!m4aOk || (chosenCacheIdx >= 0 && !m4aCache[chosenCacheIdx].buf)) && !streamCtx) {
         client.print("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         client.stop();
         return;
@@ -3504,6 +3803,7 @@ void acceptNewSdHttpClient(WiFiClient& client) {
   sdSlots[slotIdx].active    = true;
   sdSlots[slotIdx].isM4a     = isM4a;
   sdSlots[slotIdx].m4aCacheIdx = chosenCacheIdx;
+  sdSlots[slotIdx].m4aStream   = streamCtx;
   sdSlots[slotIdx].client    = client;
   sdSlots[slotIdx].file      = f;
   sdSlots[slotIdx].offset    = rangeStart;
@@ -3536,16 +3836,34 @@ void sdHttpTask(void* param) {
 
       size_t toSend = min(sizeof(chunkBuf), sdSlots[i].remaining);
       if (sdSlots[i].isM4a) {
-        int cIdx = sdSlots[i].m4aCacheIdx;
-        if (cIdx < 0 || cIdx >= MAX_M4A_CACHE || !m4aCache[cIdx].buf || sdSlots[i].offset + toSend > m4aCache[cIdx].len) {
-          closeSdSlot(i);
-          continue;
-        }
-        size_t w = sdSlots[i].client.write(m4aCache[cIdx].buf + sdSlots[i].offset, toSend);
-        if (w > 0) {
-          sdSlots[i].offset    += w;
-          sdSlots[i].remaining -= w;
-          didWork = true;
+        if (sdSlots[i].m4aStream) {
+          M4aStreamContext* ctx = sdSlots[i].m4aStream;
+          if (ctx->framePos >= ctx->frameLen) {
+            if (sdBusMutex) xSemaphoreTake(sdBusMutex, portMAX_DELAY);
+            bool ok = fillNextAdtsFrame(ctx, sdSlots[i].file);
+            if (sdBusMutex) xSemaphoreGive(sdBusMutex);
+            if (!ok) { closeSdSlot(i); continue; }
+          }
+          size_t availInFrame = ctx->frameLen - ctx->framePos;
+          size_t w = sdSlots[i].client.write(ctx->frameBuf + ctx->framePos, availInFrame);
+          if (w > 0) {
+            ctx->framePos        += (uint16_t)w;
+            sdSlots[i].offset    += w;
+            sdSlots[i].remaining -= w;
+            didWork = true;
+          }
+        } else {
+          int cIdx = sdSlots[i].m4aCacheIdx;
+          if (cIdx < 0 || cIdx >= MAX_M4A_CACHE || !m4aCache[cIdx].buf || sdSlots[i].offset + toSend > m4aCache[cIdx].len) {
+            closeSdSlot(i);
+            continue;
+          }
+          size_t w = sdSlots[i].client.write(m4aCache[cIdx].buf + sdSlots[i].offset, toSend);
+          if (w > 0) {
+            sdSlots[i].offset    += w;
+            sdSlots[i].remaining -= w;
+            didWork = true;
+          }
         }
       } else {
         if (sdBusMutex) xSemaphoreTake(sdBusMutex, portMAX_DELAY);
