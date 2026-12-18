@@ -7,7 +7,7 @@
 // Serial monitor runs with 115200 baud!
 //
 // companion_esp32_bt_a2dp_bridge.ino
-// for the 2nd ESP chip (plus bt/wifi antenna!) inside the Waveshare knob to handle A2DP audio
+// for the 2nd ESP chip (plus bt/wifi antenna!) inside the Waveshare knob to handle A2DP
 // 
 // copy libraries to your Arduino IDE
 // cd ~/Arduino/libraries
@@ -53,10 +53,21 @@ static volatile uint32_t bytesOutTotal = 0;
 static volatile int32_t  lastFrameCnt  = 0;
 
 static String        targetDeviceName = "";
+static uint8_t       targetMac[6]     = {0};
+static bool          hasTargetMac     = false;
+
 static String        discoveredList[20];
 static String        discoveredName[20];
 static esp_bd_addr_t discoveredMac[20];
 static int           discoveredCount  = 0;
+
+#define MAX_SAVED_SPEAKERS 6
+struct SavedSpeaker {
+  String  name;
+  uint8_t mac[6];
+};
+static SavedSpeaker savedSpeakers[MAX_SAVED_SPEAKERS];
+static int          savedSpeakerCount = 0;
 
 inline uint32_t ringAvailable() {
   return (ringHead - ringTail) & (PCM_RING_SIZE - 1);
@@ -64,6 +75,94 @@ inline uint32_t ringAvailable() {
 
 inline uint32_t ringFree() {
   return (PCM_RING_SIZE - 1) - ringAvailable();
+}
+
+void formatMacStr(const uint8_t* mac, char* outStr) {
+  snprintf(outStr, 20, "%02x:%02x:%02x:%02x:%02x:%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+bool parseMacStr(const String& s, uint8_t* outMac) {
+  unsigned int b[6];
+  if (sscanf(s.c_str(), "%02x:%02x:%02x:%02x:%02x:%02x",
+             &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+    return false;
+  }
+  for (int i = 0; i < 6; i++) outMac[i] = (uint8_t)b[i];
+  return true;
+}
+
+void loadSavedSpeakers() {
+  btPrefs.begin("bt_bridge", true);
+  targetDeviceName = btPrefs.getString("target", "");
+  if (btPrefs.getBytesLength("mac") == 6) {
+    btPrefs.getBytes("mac", targetMac, 6);
+    hasTargetMac = true;
+  } else {
+    hasTargetMac = false;
+  }
+
+  savedSpeakerCount = constrain(btPrefs.getInt("scount", 0), 0, MAX_SAVED_SPEAKERS);
+  int valid = 0;
+  for (int i = 0; i < savedSpeakerCount; i++) {
+    String nk = "sname" + String(i);
+    String mk = "smac"  + String(i);
+    String nm = btPrefs.getString(nk.c_str(), "");
+    if (nm.length() > 0 && btPrefs.getBytesLength(mk.c_str()) == 6) {
+      savedSpeakers[valid].name = nm;
+      btPrefs.getBytes(mk.c_str(), savedSpeakers[valid].mac, 6);
+      valid++;
+    }
+  }
+  savedSpeakerCount = valid;
+  btPrefs.end();
+
+  // Auto-migrate existing paired speaker into the Saved Speakers list if scount was 0
+  if (savedSpeakerCount == 0 && targetDeviceName.length() > 0 && hasTargetMac) {
+    saveSpeakerAsMru(targetDeviceName, targetMac);
+  }
+}
+
+void saveSpeakerAsMru(const String& name, const uint8_t* mac) {
+  if (name.length() == 0 || !mac) return;
+
+  SavedSpeaker updated[MAX_SAVED_SPEAKERS];
+  updated[0].name = name;
+  memcpy(updated[0].mac, mac, 6);
+  int cnt = 1;
+
+  for (int i = 0; i < savedSpeakerCount && cnt < MAX_SAVED_SPEAKERS; i++) {
+    if (memcmp(savedSpeakers[i].mac, mac, 6) == 0) continue;
+    updated[cnt++] = savedSpeakers[i];
+  }
+
+  savedSpeakerCount = cnt;
+  for (int i = 0; i < savedSpeakerCount; i++) {
+    savedSpeakers[i] = updated[i];
+  }
+
+  btPrefs.begin("bt_bridge", false);
+  btPrefs.putInt("scount", savedSpeakerCount);
+  for (int i = 0; i < savedSpeakerCount; i++) {
+    String nk = "sname" + String(i);
+    String mk = "smac"  + String(i);
+    btPrefs.putString(nk.c_str(), savedSpeakers[i].name);
+    btPrefs.putBytes(mk.c_str(), savedSpeakers[i].mac, 6);
+  }
+  btPrefs.end();
+}
+
+void sendBridgeStatusToS3() {
+  for (int i = 0; i < savedSpeakerCount; i++) {
+    char macStr[20];
+    formatMacStr(savedSpeakers[i].mac, macStr);
+    Serial2.printf("SAVED|%s|%s\n", macStr, savedSpeakers[i].name.c_str());
+  }
+  esp_a2d_connection_state_t cs = a2dp_source.get_connection_state();
+  const char* st = (cs == ESP_A2D_CONNECTION_STATE_CONNECTED)     ? "CONNECTED" :
+                   (cs == ESP_A2D_CONNECTION_STATE_CONNECTING)    ? "CONNECTING" :
+                   (cs == ESP_A2D_CONNECTION_STATE_DISCONNECTING) ? "DISCONNECTING" : "DISCONNECTED";
+  Serial2.printf("STATE|%s|%s\n", st, targetDeviceName.c_str());
 }
 
 void ringWrite(const uint8_t* src, size_t len) {
@@ -104,11 +203,10 @@ int32_t get_sound_data(Frame* frame, int32_t frame_count) {
     return frame_count;
   }
 
-  // Exact 1.000x pitch (65536 in 16.16 fixed point) with +/- 1% crystal drift trim around 10 KB (2560 frames)
   int32_t errFrames = (int32_t)availFrames - 2560;
   int32_t stepFP = 65536 + (errFrames / 8);
-  if (stepFP < 64880) stepFP = 64880; // -1.0%
-  if (stepFP > 66192) stepFP = 66192; // +1.0%
+  if (stepFP < 64880) stepFP = 64880;
+  if (stepFP > 66192) stepFP = 66192;
 
   uint32_t maxSrcFrames = availFrames - 2;
   uint32_t curFP = fracPos;
@@ -141,8 +239,7 @@ int32_t get_sound_data(Frame* frame, int32_t frame_count) {
 bool is_valid_bt_device_scan(const char* ssid, esp_bd_addr_t address, int rssi) {
   if (!ssid || strlen(ssid) == 0) return false;
   char macStr[20];
-  snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x",
-           address[0], address[1], address[2], address[3], address[4], address[5]);
+  formatMacStr(address, macStr);
 
   bool seen = false;
   for (int i = 0; i < discoveredCount; i++) {
@@ -160,6 +257,11 @@ bool is_valid_bt_device_scan(const char* ssid, esp_bd_addr_t address, int rssi) 
 }
 
 void on_connection_state(esp_a2d_connection_state_t state, void* ptr) {
+  if (state == ESP_A2D_CONNECTION_STATE_CONNECTED && targetDeviceName.length() == 0 && savedSpeakerCount > 0) {
+    targetDeviceName = savedSpeakers[0].name;
+    memcpy(targetMac, savedSpeakers[0].mac, 6);
+    hasTargetMac = true;
+  }
   const char* st = (state == ESP_A2D_CONNECTION_STATE_CONNECTED)     ? "CONNECTED" :
                    (state == ESP_A2D_CONNECTION_STATE_CONNECTING)    ? "CONNECTING" :
                    (state == ESP_A2D_CONNECTION_STATE_DISCONNECTING) ? "DISCONNECTING" : "DISCONNECTED";
@@ -169,6 +271,10 @@ void on_connection_state(esp_a2d_connection_state_t state, void* ptr) {
     overflowCount = 0;
     badPktCount   = 0;
     underrunCount = 0;
+    if (hasTargetMac && targetDeviceName.length() > 0) {
+      saveSpeakerAsMru(targetDeviceName, targetMac);
+      sendBridgeStatusToS3();
+    }
   } else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
     ringHead = 0;
     ringTail = 0;
@@ -186,36 +292,29 @@ void setup() {
   Serial2.setRxBufferSize(4096);
   Serial2.begin(S3_UART_BAUD, SERIAL_8N1, S3_UART_RX_PIN, S3_UART_TX_PIN);
 
-  uint8_t savedMac[6] = {0};
-  bool hasSavedMac = false;
-
-  btPrefs.begin("bt_bridge", true);
-  targetDeviceName = btPrefs.getString("target", "");
-  if (btPrefs.getBytesLength("mac") == 6) {
-    btPrefs.getBytes("mac", savedMac, 6);
-    hasSavedMac = true;
-  }
-  btPrefs.end();
+  loadSavedSpeakers();
 
   a2dp_source.set_data_callback_in_frames(get_sound_data);
   a2dp_source.set_on_connection_state_changed(on_connection_state);
-  a2dp_source.set_auto_reconnect(true);
+  a2dp_source.set_auto_reconnect(targetDeviceName.length() > 0);
   a2dp_source.set_volume(100);
 
-  if (hasSavedMac && targetDeviceName.length() > 0) {
-    Serial.printf("[BT] Direct-MAC auto-reconnect to: %s (%02x:%02x:%02x:%02x:%02x:%02x)\n",
-                  targetDeviceName.c_str(),
-                  savedMac[0], savedMac[1], savedMac[2], savedMac[3], savedMac[4], savedMac[5]);
+  if (hasTargetMac && targetDeviceName.length() > 0) {
+    Serial.printf("[BT] Direct-MAC auto-reconnect to: %s\n", targetDeviceName.c_str());
+    sendBridgeStatusToS3();
     Serial2.printf("STATE|CONNECTING|%s\n", targetDeviceName.c_str());
     a2dp_source.start();
     delay(300);
-    a2dp_source.connect_to(savedMac);
+    a2dp_source.connect_to(targetMac);
   } else if (targetDeviceName.length() > 0) {
     Serial.printf("[BT] Clean boot connecting to: %s\n", targetDeviceName.c_str());
+    sendBridgeStatusToS3();
     Serial2.printf("STATE|CONNECTING|%s\n", targetDeviceName.c_str());
     a2dp_source.start(targetDeviceName.c_str());
   } else {
     Serial.println("[BT] Clean boot scan mode");
+    delay(400);
+    sendBridgeStatusToS3();
     Serial2.println("SCANNING|1");
     a2dp_source.set_ssid_callback(is_valid_bt_device_scan);
     a2dp_source.start();
@@ -233,7 +332,7 @@ void loop() {
 
   int avail = Serial2.available();
   if (avail > 0) {
-    if (avail > 512) avail = 512; // Process max 512 B per pass so Bluedroid HCI H4 never stalls!
+    if (avail > 512) avail = 512;
     size_t n = Serial2.readBytes(rxTemp, avail);
     size_t pos = 0;
 
@@ -260,7 +359,9 @@ void loop() {
             if (cmdLine.length() > 0) {
               Serial.printf("[BT] RX CMD: %s\n", cmdLine.c_str());
             }
-            if (cmdLine == "CMD|SCAN") {
+            if (cmdLine == "CMD|QUERY") {
+              sendBridgeStatusToS3();
+            } else if (cmdLine == "CMD|SCAN") {
               btPrefs.begin("bt_bridge", false);
               btPrefs.putString("target", "");
               btPrefs.remove("mac");
@@ -268,6 +369,24 @@ void loop() {
               Serial2.println("SCANNING|1");
               delay(20);
               ESP.restart();
+            } else if (cmdLine.startsWith("CMD|CONN_MAC|")) {
+              // CMD|CONN_MAC|<mac>|<name>
+              int p1 = cmdLine.indexOf('|', 13);
+              String macStr  = (p1 > 13) ? cmdLine.substring(13, p1) : "";
+              String devName = (p1 > 13) ? cmdLine.substring(p1 + 1) : "";
+              macStr.trim();
+              devName.trim();
+              uint8_t parsedMac[6];
+              if (devName.length() > 0 && parseMacStr(macStr, parsedMac)) {
+                saveSpeakerAsMru(devName, parsedMac);
+                btPrefs.begin("bt_bridge", false);
+                btPrefs.putString("target", devName);
+                btPrefs.putBytes("mac", parsedMac, 6);
+                btPrefs.end();
+                Serial2.printf("STATE|CONNECTING|%s\n", devName.c_str());
+                delay(20);
+                ESP.restart();
+              }
             } else if (cmdLine.startsWith("CMD|CONN|")) {
               String nextTarget = cmdLine.substring(9);
               nextTarget.trim();
@@ -294,6 +413,7 @@ void loop() {
             } else if (cmdLine == "CMD|DISC") {
               btPrefs.begin("bt_bridge", false);
               btPrefs.putString("target", "");
+              btPrefs.remove("mac");
               btPrefs.end();
               Serial2.println("STATE|DISCONNECTED|");
               delay(20);
@@ -330,7 +450,7 @@ void loop() {
         case RX_HDR_CHK: {
           uint8_t expected = (uint8_t)(0xAA ^ 0x55 ^ pktLo ^ pktHi);
           pktLen = (uint16_t)pktLo | ((uint16_t)pktHi << 8);
-          if (b == expected && pktLen > 0 && pktLen <= 4096) {
+          if (b == expected && pktLen > 0 && pktLen <= 2048) {
             pktGot = 0;
             rxState = RX_PAYLOAD;
           } else {
@@ -344,25 +464,6 @@ void loop() {
           rxState = RX_IDLE;
           break;
       }
-    }
-  }
-
-  static uint32_t lastStat = 0;
-  static uint32_t lastIn = 0, lastOut = 0;
-  if (millis() - lastStat >= 3000) {
-    uint32_t dt = millis() - lastStat;
-    lastStat = millis();
-    uint32_t dIn = bytesInTotal - lastIn;
-    uint32_t dOut = bytesOutTotal - lastOut;
-    lastIn = bytesInTotal;
-    lastOut = bytesOutTotal;
-    if (a2dp_source.is_connected()) {
-      Serial.printf("[BT-STAT] ring=%u in=%.1fKB/s out=%.1fKB/s fc=%d under=%u over=%u bad=%u\n",
-                    ringAvailable(),
-                    (dIn * 1000.0f) / (dt * 1024.0f),
-                    (dOut * 1000.0f) / (dt * 1024.0f),
-                    (int)lastFrameCnt,
-                    underrunCount, overflowCount, badPktCount);
     }
   }
 
